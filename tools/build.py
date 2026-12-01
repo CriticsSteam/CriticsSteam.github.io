@@ -257,7 +257,8 @@ def yt_poster(yid):
                 return f"{stem}{ext}"
     return None
 
-def iframe_html(p, pre="../"):
+def video_list(p):
+    """[(kind, src, poster)] for a post: VK / YouTube / Telegram video embeds."""
     bits, seen = [], set()
     yids = list(p.get("youtube") or [])
     vk_embeds = []
@@ -291,12 +292,12 @@ def iframe_html(p, pre="../"):
         if vk in seen:
             continue
         seen.add(vk)
-        bits.append(video_facade("vk", vk, poster0, pre))
+        bits.append(("vk", vk, poster0))
     for yid in list(dict.fromkeys(yids)):
         if yid in seen:
             continue
         seen.add(yid)
-        bits.append(video_facade("yt", f"https://www.youtube-nocookie.com/embed/{yid}?autoplay=1", yt_poster(yid) or poster0, pre))
+        bits.append(("yt", f"https://www.youtube-nocookie.com/embed/{yid}?autoplay=1", yt_poster(yid) or poster0))
     if p.get("source") == "tg" and p.get("video"):
         tid = p.get("tg_id")
         if not tid and str(p.get("id", "")).startswith("tg-"):
@@ -305,8 +306,11 @@ def iframe_html(p, pre="../"):
             key = f"tg:{tid}"
             if key not in seen:
                 seen.add(key)
-                bits.append(video_facade("tg", f"criticssteam/{tid}", poster0, pre))
-    return "\n".join(bits)
+                bits.append(("tg", f"criticssteam/{tid}", poster0))
+    return bits
+
+def iframe_html(p, pre="../"):
+    return "\n".join(video_facade(k, src, poster, pre) for k, src, poster in video_list(p))
 
 def media_rel(stem):
     """Return an existing full-size media path for a stem like 'img/vk/1_0', preferring WebP."""
@@ -362,6 +366,9 @@ for p in vk["posts"]:
         "orig": f"https://vk.com/wall-196461758_{p['wall_ids'][0]}" if p.get("wall_ids") else "https://vk.com/criticssteam",
         "poll": None,
         "document": None,
+        "imgs_remote": p.get("imgs_remote") or [],
+        "links": p.get("links") or [],
+        "reposts": p.get("reposts") or [],
     }
     item["t"] = title_of(item)
     item["vk_videos"] = p.get("vk_videos") or []
@@ -414,6 +421,9 @@ for p in tg["posts"]:
         "orig": f"https://t.me/criticssteam/{p['id']}",
         "reply_to": p.get("reply_to"),
         "voice": p.get("voice"),
+        "imgs_remote": p.get("imgs") or [],
+        "links": p.get("links") or [],
+        "corrected": p["id"] in TG_CORR,
     }
     item["t"] = title_of(item)
     item["poll"] = p.get("poll")
@@ -431,6 +441,20 @@ def write_data(name, var_js):
     (OUT / "data").mkdir(exist_ok=True)
     (OUT / "data" / name).write_text(var_js, encoding="utf-8")
     return f"data/{name}?v=" + __import__("hashlib").sha1(var_js.encode("utf-8")).hexdigest()[:10]
+
+# tools/export_zombie_farm.py runs this script with CS_DUMP_ARCH=<file> to reuse
+# exactly the same loading / correction / classification logic, then stops here.
+if os.environ.get("CS_DUMP_ARCH"):
+    dump = []
+    for p in arch:
+        q = dict(p)
+        q["videos"] = [{"kind": k, "src": src, "poster": poster} for k, src, poster in video_list(p)]
+        q["rubric_names"] = {k: pretty(k) for k in (p["rubrics"] or ["none"])}
+        q["date_human"] = rd(p["date"])
+        q["description"] = describe(p, 300)
+        dump.append(q)
+    Path(os.environ["CS_DUMP_ARCH"]).write_text(json.dumps({"site": SITE, "posts": dump}, ensure_ascii=False), encoding="utf-8")
+    sys.exit(0)
 
 RANDOM_JS = write_data("random.js", "(window.CS=window.CS||{}).random=" + json.dumps([p["id"] for p in arch], separators=(",", ":")) + ";")
 

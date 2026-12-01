@@ -241,3 +241,14 @@ iframe.emb, .video-frame{width:100%;aspect-ratio:16/9;border:0;border-radius:6px
 .era-vk{margin:8px 0 18px;padding:18px 20px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
 .era-vk h2{margin:6px 0 8px;font-size:clamp(24px,3vw,36px)}
 .era-vk .lede{margin:0 0 8px}
+/* archive: load more + static pager (modernize-2026-12) */
+.more-wrap{text-align:center;margin:34px 0 0}.more-wrap [hidden],#more[hidden]{display:none}
+#more[aria-busy=true]{opacity:.6;pointer-events:none}
+.pager{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center;margin:40px 0 0}
+.pager-n{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+.pager-n a,.pager-n b{min-width:34px;padding:6px 8px;text-align:center;border:1px solid var(--line);border-radius:10px;font:600 13px var(--mono);color:var(--mut)}
+.pager-n b{color:var(--ink);border-color:var(--blue)}
+.filt-reset{flex:none;cursor:pointer}
+.grid .empty{grid-column:1/-1;text-align:center;padding:30px 0}
+.reply-to{margin:6px 0 18px}
+a:focus-visible,button:focus-visible,input:focus-visible,.card:focus-visible{outline:2px solid var(--blue);outline-offset:3px}

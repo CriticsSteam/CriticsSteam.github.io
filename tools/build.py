@@ -7,12 +7,13 @@ from collections import Counter, OrderedDict
 from bs4 import BeautifulSoup
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
-from cslib import TAG_RE, is_rubric, tag_key, tag_name, section_text
+from cslib import (TAG_RE, is_rubric, tag_key, tag_name, section_text,
+                   plural, nplural, RUBRIC_ALIASES, canon_rubric, canon_rubrics, summarize)
 
 OUT = Path(os.environ.get("OUT_DIR") or TOOLS.parent)
 SRC = TOOLS / "source"
 # cache-busting tags: bump ASSET_V whenever v3.css / v3.js / games.js change
-ASSET_V = "lg4"
+ASSET_V = "m1"
 HERO_V = "lg4"
 SITE = os.environ.get("SITE_URL", "https://criticssteam.github.io")
 M = ["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"]
@@ -95,7 +96,7 @@ def is_junk_tg(raw):
     text = (raw.get("text") or "").strip()
     if SERVICE_RE.search(text):
         return True
-    if not text and not raw.get("imgs") and not raw.get("video") and not raw.get("poll") and not raw.get("document"):
+    if not text and not raw.get("imgs") and not raw.get("video") and not raw.get("poll") and not raw.get("document") and not raw.get("voice"):
         return True
     return False
 
@@ -193,6 +194,8 @@ def title_of(p):
     # drop pure hashtag lines
     lines = [l for l in lines if not re.fullmatch(r"[#@\wА-Яа-яЁё\s/]+", l) or not l.startswith("#")]
     if not lines:
+        if p.get("voice"):
+            return "Голосовое сообщение"
         if p.get("vk_num"):
             return f"Пост №{p['vk_num']}"
         return f"Пост {p['id']}"
@@ -204,6 +207,20 @@ def excerpt(t, n=160):
     t = re.sub(r"https?://\S+", "", t)
     t = re.sub(r"\s+", " ", t).strip()
     return (t[:n] + "…") if len(t) > n else t
+
+KIND_LABEL = {
+    "видеокритика": "Видеокритика",
+    "обзорызнаменитостей": "Обзор знаменитости:",
+}
+
+def describe(p, n=160):
+    """Clean short description for cards / RSS / meta (see cslib.summarize)."""
+    prim = p.get("primary") or "none"
+    label = KIND_LABEL.get(prim) or (f"{pretty(prim)}:" if prim != "none" else None)
+    d = summarize(p.get("text") or "", n, kind_label=label, title=p.get("t"))
+    if not d and p.get("voice"):
+        d = f"Голосовое сообщение ({p['voice']})"
+    return d
 
 YT_ID_RE = re.compile(r"(?:youtube(?:-nocookie)?\.com/(?:embed/|watch\?v=)|youtu\.be/)([A-Za-z0-9_-]{11})")
 
@@ -337,8 +354,8 @@ for p in vk["posts"]:
         "iframes": p.get("iframes") or [],
         "youtube": p.get("youtube") or [],
         "hashtags": p["hashtags"],
-        "rubrics": p["rubrics"],
-        "primary": p["primary"],
+        "rubrics": canon_rubrics(p["rubrics"]),
+        "primary": canon_rubric(p["primary"]),
         "views": "",
         "wall_ids": p.get("wall_ids") or [],
         "text_chars": p.get("text_chars") or re.sub(r"\s+", "", p["text"]),
@@ -352,13 +369,23 @@ for p in vk["posts"]:
         continue
     arch.append(item)
 
+# Verified corrections of the Telegram import (see tools/tg_verify.py, tools/tg_extract.py).
+# Only the post's own text is restored; date, id and media stay as imported.
+TG_CORR = {}
+if (SRC / "tg_corrections.json").exists():
+    TG_CORR = {int(k): v for k, v in json.load(open(SRC / "tg_corrections.json", encoding="utf-8"))["posts"].items()}
+
 # TG posts
 for p in tg["posts"]:
+    if p["id"] in TG_CORR:
+        c = TG_CORR[p["id"]]
+        p = dict(p, text=c["text"], html=c["html"], reply_to=c.get("reply_to"), voice=c.get("voice"))
     tags = ["#" + t for t in TAG_RE.findall(p.get("text") or "")]
     rubs, seen = [], set()
     for t in tags:
-        if is_rubric(t) and tag_key(t) not in seen:
-            rubs.append(tag_key(t)); seen.add(tag_key(t))
+        k = canon_rubric(tag_key(t))
+        if is_rubric(t) and k not in seen:
+            rubs.append(k); seen.add(k)
     imgs = []
     for i, _u in enumerate(p.get("imgs") or []):
         rel = media_rel(f"img/tg/{p['id']}_{i}")
@@ -385,6 +412,8 @@ for p in tg["posts"]:
         "wall_ids": [],
         "text_chars": re.sub(r"\s+", "", text),
         "orig": f"https://t.me/criticssteam/{p['id']}",
+        "reply_to": p.get("reply_to"),
+        "voice": p.get("voice"),
     }
     item["t"] = title_of(item)
     item["poll"] = p.get("poll")
@@ -396,6 +425,14 @@ for p in tg["posts"]:
 
 arch.sort(key=lambda p: (p["date"] or "", p["id"]))
 byid = {p["id"]: p for p in arch}
+
+def write_data(name, var_js):
+    """Write data/<name> and return its URL with a content-hash cache tag."""
+    (OUT / "data").mkdir(exist_ok=True)
+    (OUT / "data" / name).write_text(var_js, encoding="utf-8")
+    return f"data/{name}?v=" + __import__("hashlib").sha1(var_js.encode("utf-8")).hexdigest()[:10]
+
+RANDOM_JS = write_data("random.js", "(window.CS=window.CS||{}).random=" + json.dumps([p["id"] for p in arch], separators=(",", ":")) + ";")
 
 # rubric index: all posts that carry the hashtag (not only primary)
 rub_posts = OrderedDict()
@@ -470,6 +507,18 @@ def picture(rel, alt, pre="", sizes="(max-width:800px) 100vw, 420px"):
         f'srcset="{esc(", ".join(srcset))}" sizes="{esc(sizes)}" alt="{esc(alt)}">'
     )
 
+# which data files each page needs (everything else needs none; the random-post
+# button loads data/random.js on click, the archive loads its data on demand)
+DATA_FOR = {
+    "hall.html": ["celebs"],
+    "games/znamenitost.html": ["celebs"],
+    "games/igra.html": ["game-igra"],
+    "games/leto.html": ["game-year"],
+    "games/pravda.html": ["game-pravda"],
+    "games/mashina.html": ["game-times"],
+}
+DATA_FILES = {}  # key -> "data/<file>?v=<hash>", filled when the files are written
+
 def page(path, ttl, desc, body, img="img/og.jpg", depth=0, typ="website", ld=None, extra_js=None, extra_head="", canonical=None):
     pre = "../" * depth
     nav = nav_html(path, pre)
@@ -490,7 +539,7 @@ def page(path, ttl, desc, body, img="img/og.jpg", depth=0, typ="website", ld=Non
 <link rel="stylesheet" href="{pre}v3.css?v={ASSET_V}">{extra_head}{ldj}</head><body>
 <header class="top"><a class="brand" href="{pre}index.html"><img src="{pre}img/avatar.jpg" alt="Критики Steam"><span>Критики<em>Steam</em></span></a>
 <nav id="nav">{nav}</nav>
-<div class="tr"><button class="rnd" data-pre="{pre}" title="Случайный пост">🎲 <span>Случайный</span></button>
+<div class="tr"><button class="rnd" data-pre="{pre}" data-src="{pre}{RANDOM_JS}" title="Случайный пост">🎲 <span>Случайный</span></button>
 <a class="tg" href="https://t.me/criticssteam" target="_blank" rel="noopener">Telegram ↗</a>
 <button class="burger" aria-label="Меню" onclick="document.body.classList.toggle('menu')">☰</button></div></header>
 <main>{body}</main>
@@ -500,14 +549,14 @@ def page(path, ttl, desc, body, img="img/og.jpg", depth=0, typ="website", ld=Non
 <a href="{pre}rubrics.html">Все рубрики</a></div></div>
 <p class="fine"><a href="https://nomberprojects.github.io/" rel="author noopener" target="_blank">Создатель проекта — Nomber</a></p>
 <p class="fine">Обзоры принадлежат их авторам в Steam. Изображения знаменитостей использованы в пародийно-юмористическом контексте.</p></footer>
-<script src="{pre}data.js"></script><script src="{pre}v3.js?v={ASSET_V}"></script>{f'<script src="{pre}{extra_js}"></script>' if extra_js else ''}</body></html>'''
+{"".join(f'<script src="{pre}__DATA_{k}__"></script>' for k in DATA_FOR.get(path, []))}<script src="{pre}v3.js?v={ASSET_V}"></script>{f'<script src="{pre}{extra_js}?v={ASSET_V}"></script>' if extra_js else ''}</body></html>'''
 
 def media_block(p, pre=""):
     if p["imgs"]:
         vid = " vid" if p["video"] else ""
         return f'<div class="cimg{vid}">{picture(p["imgs"][0], p["t"], pre)}</div>'
     # designed text cover — NEVER a blank/striped box
-    q = excerpt(p["text"], 180) or p["t"]
+    q = describe(p, 180) or p["t"]
     vid = " vid" if p["video"] else ""
     return f'<div class="cover{vid}"><span class="lbl">{esc(pretty(p["primary"]))}</span><p class="q">{esc(q)}</p></div>'
 
@@ -519,7 +568,7 @@ def card(p, pre=""):
         f'<a class="card" data-r="{" ".join(p["rubrics"] or ["none"])}" data-y="{p["date"][:4]}" data-s="{p["source"]}" href="{pre}post/{p["id"]}.html">'
         f'{media_block(p, pre)}<div class="cb"><span class="lbl">{esc(pretty(p["primary"]))}</span>'
         f'<span class="badge-src {src}">{srcn}</span>'
-        f'<h3>{esc(p["t"])}</h3><p>{esc(excerpt(p["text"], 130))}</p>'
+        f'<h3>{esc(p["t"])}</h3><p>{esc(describe(p, 130))}</p>'
         f'<span class="mt">{rd(p["date"])}{views}</span></div></a>'
     )
 
@@ -551,19 +600,26 @@ for i, p in enumerate(arch):
     if i < len(arch) - 1:
         nav += f'<a class="r" href="{arch[i+1]["id"]}.html">{esc(arch[i+1]["t"])} →</a>'
     tags = " ".join(
-        f'<a href="../rubric/{tag_key(t) if is_rubric(t) else p["primary"]}.html">#{esc(tag_name(t))}</a>'
+        f'<a href="../rubric/{canon_rubric(tag_key(t)) if is_rubric(t) else p["primary"]}.html">#{esc(tag_name(t))}</a>'
         if is_rubric(t) else f'<span>#{esc(tag_name(t))}</span>'
         for t in p["hashtags"]
     )
     # celebrity card button if in hall
     celeb_btn = ""
-    views = f' · {p["views"]} просмотров' if p["views"] else ""
+    views = f' · {nplural(p["views"], "просмотр", "просмотра", "просмотров")}' if p["views"] else ""
+    reply_note = ""
+    if p.get("reply_to"):
+        rp = byid.get(f"tg-{p['reply_to']}")
+        rlink = f'<a href="{rp["id"]}.html">публикацию от {rd(rp["date"])}</a>' if rp else f'<a href="https://t.me/criticssteam/{p["reply_to"]}" target="_blank" rel="noopener">публикацию №{p["reply_to"]}</a>'
+        reply_note = f'<p class="nt reply-to">↩ Ответ на {rlink}</p>'
+    if p.get("voice") and not p["text"]:
+        content = f'<p>🎙 Голосовое сообщение ({esc(p["voice"])}) — <a href="{esc(p["orig"])}" target="_blank" rel="noopener">слушать в Telegram ↗</a></p>'
     html_page = f'''<article class="art" data-src="{p['source']}" data-sid="{p['id']}">
 <div class="ah"><a class="crumb" href="{crumb_href}">{esc(crumb)}</a>
 <span class="badge-src {p['source']}">{srcn}</span>
 <h1>{esc(p["t"])}</h1>
 <div class="mt">{rd(p["date"])}{views}{orig_note} · <a href="{esc(p["orig"])}" target="_blank" rel="noopener">{orig_label}</a></div></div>
-<div class="gal">{imgs}</div>
+{reply_note}<div class="gal">{imgs}</div>
 {extra}
 <div class="{body_cls}">{content}</div>
 {f'<p class="tags" style="margin-top:28px">{tags}</p>' if tags else ""}
@@ -575,7 +631,7 @@ for i, p in enumerate(arch):
           "sameAs": p["orig"]}
     (OUT / "post" / f"{p['id']}.html").write_text(
         page(f"post/{p['id']}.html", f"{p['t']} — Критики Steam",
-             excerpt(p["text"], 200) or p["t"], html_page, ogimg, 1, "article", ld),
+             describe(p, 200) or p["t"], html_page, ogimg, 1, "article", ld),
         encoding="utf-8")
 
 # ---------------- rubric pages ----------------
@@ -592,7 +648,7 @@ for k in rub_order:
     # surrealism: emphasize completeness
     extra = ""
     if k == "сюрреализм":
-        extra = f'<p class="nt">В рубрике {len(ps)} текстов из ВКонтакте и Telegram. На странице каждого поста — полный оригинальный текст, включая переносы строк, эмодзи и репосты.</p>'
+        extra = f'<p class="nt">В рубрике {nplural(len(ps), "текст", "текста", "текстов")} из ВКонтакте и Telegram. На странице каждого поста — полный оригинальный текст, включая переносы строк, эмодзи и репосты.</p>'
     body = f'''<section class="pg"><div class="ph1"><span class="kick">Рубрика · {len(ps)}</span>
 <h1>{esc(pretty(k))}</h1>{lead}{extra}
 <p><a class="ghost sm" href="../rubrics.html">Все рубрики</a></p></div>
@@ -601,11 +657,28 @@ for k in rub_order:
         page(f"rubric/{k}.html", f"{pretty(k)} — Критики Steam", desc, body, depth=1),
         encoding="utf-8")
 
+# old URLs of merged rubrics (hashtag typos) -> redirect to the canonical rubric
+for alias, target in RUBRIC_ALIASES.items():
+    t_url = f"{target}.html"
+    rbody = (
+        f'<section class="pg"><div class="ph1"><span class="kick">Рубрика</span>'
+        f'<h1>{esc(pretty(alias))}</h1>'
+        f'<p class="lede">Этот хэштег — вариант написания рубрики «{esc(pretty(target))}». '
+        f'Публикации с ним теперь собраны там.</p>'
+        f'<p><a class="btn" href="{esc(t_url)}">Перейти в рубрику «{esc(pretty(target))}» →</a></p></div></section>'
+    )
+    (OUT / "rubric" / f"{alias}.html").write_text(
+        page(f"rubric/{alias}.html", f"{pretty(alias)} → {pretty(target)} — Критики Steam",
+             f"Рубрика «{pretty(alias)}» объединена с рубрикой «{pretty(target)}».", rbody, depth=1,
+             extra_head=f'<meta http-equiv="refresh" content="0;url={esc(t_url)}"><meta name="robots" content="noindex">',
+             canonical=f"{SITE}/rubric/{target}.html"),
+        encoding="utf-8")
+
 # rubrics index
 items = []
 for k in rub_order:
     items.append(f'<a href="rubric/{k}.html"><b>{rub_count[k]}</b><h3>{esc(pretty(k))}</h3></a>')
-body = f'''<section class="pg"><div class="ph1"><span class="kick">{len(rub_order)} рубрик</span>
+body = f'''<section class="pg"><div class="ph1"><span class="kick">{nplural(len(rub_order), "рубрика", "рубрики", "рубрик")}</span>
 <h1>Рубрики</h1><p class="lede">Рубрика каждого поста задаётся только его хэштегом. Посты без рубричного хэштега собраны в «Без рубрики».</p></div>
 <div class="rub-index">{"".join(items)}</div></section>'''
 (OUT / "rubrics.html").write_text(page("rubrics.html", "Рубрики — Критики Steam", "Все рубрики Критиков Steam по хэштегам.", body), encoding="utf-8")
@@ -624,30 +697,115 @@ vk_era = ""
 if vk_first and vk_last:
     vk_era = (
         f'<div class="era-vk" id="vkEra" hidden>'
-        f'<span class="kick">{rd(vk_first["date"])} — {rd(vk_last["date"])} · {len(vk_posts_all)} постов</span>'
+        f'<span class="kick">{rd(vk_first["date"])} — {rd(vk_last["date"])} · {nplural(len(vk_posts_all), "пост", "поста", "постов")}</span>'
         f'<h2>Эпоха ВКонтакте</h2>'
         f'<p class="lede">Полная стена паблика, выгруженная владельцем. Первый пост — {rd(vk_first["date"])}, «{esc(vk_first["t"])}». Последний — {rd(vk_last["date"])}.</p>'
         f'<p class="nt">Нумерация в выгрузке: №1–№{max((p.get("num") or 0) for p in vk_posts_all)} (пропусков нет).</p></div>'
     )
-body = f'''<section class="pg"><div class="ph1"><span class="kick">{len(arch)} публикаций · ВК + Telegram</span>
+# Archive: the first ARCH_PAGE cards are static HTML (fast first paint, crawlable);
+# the rest is reachable via "Показать ещё" (JS, data/archive.js) and via static
+# pages archive-page/N.html (no-JS + search engines). Filters and search always
+# work on the whole archive (data/archive.js + data/search.js, loaded on demand).
+ARCH_PAGE = 48
+arch_new = list(reversed(arch))
+n_pages = (len(arch_new) + ARCH_PAGE - 1) // ARCH_PAGE
+
+def img_code(rel):
+    """Compact image reference for data/archive.js: (stem, flag). Mirrors picture()."""
+    if not rel:
+        return "", ""
+    base = media_stem(rel)
+    if (OUT / f"{base}.webp").exists():
+        return base, ("w" if (OUT / f"{base}t.webp").exists() else "W")
+    return base, ("j" if (OUT / f"{base}t.jpg").exists() else "J")
+
+def norm_search(t):
+    """Search index entry: lower-case, ё->е, URLs dropped, punctuation -> space,
+    each distinct word once (order kept). The client normalises queries the
+    same way and requires every query word to occur as a substring."""
+    t = re.sub(r"https?://\S+", " ", t or "")
+    t = t.lower().replace("ё", "е")
+    words = re.sub(r"[\W_]+", " ", t).split()
+    return " ".join(dict.fromkeys(words))
+
+arch_rows, search_rows = [], []
+for p in arch_new:
+    stem, flag = img_code(p["imgs"][0] if p["imgs"] else "")
+    arch_rows.append([
+        p["id"], p["t"], describe(p, 130), p["primary"], " ".join(p["rubrics"] or ["none"]),
+        (p["date"] or "")[:10], p["views"] or "", 1 if p["video"] else 0, stem, flag,
+        "" if p["imgs"] else (describe(p, 180) or p["t"]),
+    ])
+    tags = " ".join(tag_name(t) for t in p["hashtags"])
+    rubn = " ".join(pretty(k) for k in (p["rubrics"] or ["none"]))
+    search_rows.append(norm_search(f'{p["t"]} \n {p["text"]} \n {tags} {rubn}'))
+
+arch_payload = {
+    "rub": {k: pretty(k) for k in rub_order},
+    "alias": RUBRIC_ALIASES,
+    "page": ARCH_PAGE,
+    "cols": ["id", "t", "d", "primary", "rubrics", "date", "views", "video", "img", "imgf", "cover"],
+    "posts": arch_rows,
+}
+ARCH_JS = write_data("archive.js", "window.CS_ARCHIVE=" + json.dumps(arch_payload, ensure_ascii=False, separators=(",", ":")) + ";")
+SEARCH_JS = write_data("search.js", "window.CS_SEARCH=" + json.dumps(search_rows, ensure_ascii=False, separators=(",", ":")) + ";")
+
+def pager(cur, pre):
+    def href(n):
+        return f"{pre}archive.html" if n == 1 else f"{pre}archive-page/{n}.html"
+    bits = []
+    if cur > 1:
+        bits.append(f'<a class="ghost sm" rel="prev" href="{href(cur-1)}">← Новее</a>')
+    nums = []
+    for n in range(1, n_pages + 1):
+        if n == cur:
+            nums.append(f'<b aria-current="page">{n}</b>')
+        else:
+            nums.append(f'<a href="{href(n)}">{n}</a>')
+    bits.append(f'<span class="pager-n">{"".join(nums)}</span>')
+    if cur < n_pages:
+        bits.append(f'<a class="ghost sm" rel="next" href="{href(cur+1)}">Старше →</a>')
+    return f'<nav class="pager" aria-label="Страницы архива">{"".join(bits)}</nav>'
+
+n_vk_all = sum(1 for p in arch if p["source"] == "vk")
+n_tg_all = sum(1 for p in arch if p["source"] == "tg")
+body = f'''<section class="pg"><div class="ph1"><span class="kick">{nplural(len(arch), "публикация", "публикации", "публикаций")} · ВК + Telegram</span>
 <h1>Архив</h1>
-<p class="lede">Полный архив: {sum(1 for p in arch if p["source"]=="vk")} постов из ВКонтакте (2020–2025) и {sum(1 for p in arch if p["source"]=="tg")} из Telegram. Эпоху ВКонтакте можно открыть фильтром площадки ниже.</p></div>
-<div class="filters" id="filters"><div class="filters-top"><input id="q" class="search" placeholder="Поиск: игра, знаменитость, слово…" autocomplete="off">
+<p class="lede">Полный архив: {nplural(n_vk_all, "пост", "поста", "постов")} из ВКонтакте (2020–2025) и {n_tg_all} из Telegram. Эпоху ВКонтакте можно открыть фильтром площадки ниже.</p></div>
+<div class="filters" id="filters"><div class="filters-top"><input id="q" class="search" type="search" aria-label="Поиск по всему архиву" placeholder="Поиск: игра, знаменитость, слово…" autocomplete="off">
+<button type="button" class="ghost sm filt-reset" id="filtReset" hidden>Сбросить</button>
 <button type="button" class="ghost sm filt-toggle" id="filtToggle" aria-expanded="true">Свернуть теги</button></div>
 <div class="chip-rows" id="chipRows">
 <div class="chips"><button class="chip on" data-f="all">Все <i>{len(arch)}</i></button>{chips}</div>
 <div class="chips src-filters">
 <button class="chip s on" data-s="all">Все площадки</button>
-<button class="chip s" data-s="vk">ВКонтакте <i>{sum(1 for p in arch if p["source"]=="vk")}</i></button>
-<button class="chip s" data-s="tg">Telegram <i>{sum(1 for p in arch if p["source"]=="tg")}</i></button>
+<button class="chip s" data-s="vk">ВКонтакте <i>{n_vk_all}</i></button>
+<button class="chip s" data-s="tg">Telegram <i>{n_tg_all}</i></button>
 </div>
 <div class="chips"><button class="chip y on" data-y="all">Все годы</button>{ych}</div>
 </div>
 {vk_era}
-<p class="mt" id="cnt"></p></div>
-<div class="grid" id="ag">{"".join(card(p) for p in reversed(arch))}</div></section>'''
+<p class="mt" id="cnt" aria-live="polite">Показано {min(ARCH_PAGE, len(arch))} из {len(arch)}</p></div>
+<div class="grid" id="ag" data-arch="{ARCH_JS}" data-idx="{SEARCH_JS}" data-page="{ARCH_PAGE}">{"".join(card(p) for p in arch_new[:ARCH_PAGE])}</div>
+<p class="more-wrap"><a class="btn" id="more" href="archive-page/2.html">Показать ещё</a></p>
+<noscript>{pager(1, "")}</noscript></section>'''
 (OUT / "archive.html").write_text(page("archive.html", "Архив публикаций — Критики Steam",
     "Полный архив Критиков Steam: ВКонтакте и Telegram, все рубрики по хэштегам.", body), encoding="utf-8")
+
+# static, crawlable archive pages 2..N
+(OUT / "archive-page").mkdir(exist_ok=True)
+for n in range(2, n_pages + 1):
+    chunk = arch_new[(n - 1) * ARCH_PAGE: n * ARCH_PAGE]
+    pbody = f'''<section class="pg"><div class="ph1"><span class="kick">Архив · страница {n} из {n_pages}</span>
+<h1>Архив</h1>
+<p class="lede">Публикации с {rd(chunk[-1]["date"])} по {rd(chunk[0]["date"])}. Поиск и фильтры по всему архиву — на <a href="../archive.html">главной странице архива</a>.</p></div>
+<div class="grid">{"".join(card(p, "../") for p in chunk)}</div>
+{pager(n, "../")}</section>'''
+    (OUT / "archive-page" / f"{n}.html").write_text(
+        page(f"archive-page/{n}.html", f"Архив публикаций, страница {n} — Критики Steam",
+             f"Архив Критиков Steam, страница {n} из {n_pages}: публикации с {rd(chunk[-1]['date'])} по {rd(chunk[0]['date'])}.",
+             pbody, depth=1),
+        encoding="utf-8")
 
 # ---------------- VK era: keep old URL, redirect into the archive filter ----------------
 vk_redir_head = '<meta http-equiv="refresh" content="0;url=archive.html?src=vk">'
@@ -690,12 +848,12 @@ vk_celeb = [p for p in reversed(arch) if p["source"]=="vk" and "обзорызн
 vk_gal = "".join(card(p) for p in vk_celeb[:24])
 body = f'''<section class="pg"><div class="ph1"><span class="kick">Зал славы</span>
 <h1>Обзоры знаменитостей</h1>
-<p class="lede">Флагман Критиков с 21 августа 2020 года (первый пост с хэштегом #ОбзорыЗнаменитостей во ВК — №401). Во ВКонтакте рубрика насчитывает {rub_count.get("обзорызнаменитостей",0)} публикаций с этим хэштегом, в Telegram — продолжение той же серии.</p></div>
+<p class="lede">Флагман Критиков с 21 августа 2020 года (первый пост с хэштегом #ОбзорыЗнаменитостей во ВК — №401). Во ВКонтакте рубрика насчитывает {nplural(sum(1 for p in arch if p["source"]=="vk" and "обзорызнаменитостей" in p["rubrics"]), "публикацию", "публикации", "публикаций")} с этим хэштегом, в Telegram — продолжение той же серии.</p></div>
 <div class="hofs">{hc}</div>
 <h2 style="margin:70px 0 10px">Из стены ВКонтакте</h2>
 <p class="lede">Подписи взяты из текста постов. Имена знаменитостей на картинках мы не подписывали, если их нет в самом тексте.</p>
 <div class="grid">{vk_gal}</div>
-<p style="margin-top:20px"><a href="rubric/обзорызнаменитостей.html">Все {rub_count.get("обзорызнаменитостей",0)} обзоров знаменитостей →</a></p>
+<p style="margin-top:20px"><a href="rubric/обзорызнаменитостей.html">Все {nplural(rub_count.get("обзорызнаменитостей",0), "обзор", "обзора", "обзоров")} знаменитостей →</a></p>
 </section>'''
 (OUT / "hall.html").write_text(page("hall.html", "Зал славы: обзоры знаменитостей — Критики Steam",
     "Обзоры знаменитостей Критиков Steam: ВКонтакте с 2020 года и Telegram.", body), encoding="utf-8")
@@ -779,16 +937,16 @@ hero_html = ((SRC / "hero.inc.html").read_text(encoding="utf-8")
              .replace("__YRS__", str(yrs)).replace("__V__", HERO_V))
 body = hero_html + f'''
 <section class="pg nums">
-<div><b>{yrs}</b><span>лет проекту</span></div>
-<div><b>{esc(subs)}</b><span>подписчиков в Telegram</span></div>
-<div><b>{n_vk}</b><span>постов из ВКонтакте</span></div>
-<div><b>{n_tg}</b><span>постов из Telegram</span></div>
-<div><b>{n_sur}</b><span>текстов сюрреализма</span></div>
+<div><b>{yrs}</b><span>{plural(yrs, "год", "года", "лет")} проекту</span></div>
+<div><b>{esc(subs)}</b><span>{plural(int(subs) if str(subs).isdigit() else 5, "подписчик", "подписчика", "подписчиков")} в Telegram</span></div>
+<div><b>{n_vk}</b><span>{plural(n_vk, "пост", "поста", "постов")} из ВКонтакте</span></div>
+<div><b>{n_tg}</b><span>{plural(n_tg, "пост", "поста", "постов")} из Telegram</span></div>
+<div><b>{n_sur}</b><span>{plural(n_sur, "текст", "текста", "текстов")} сюрреализма</span></div>
 </section>
 <section class="pg feats">
 <a class="feat f1" href="games.html"><span class="mono">01 / игра</span><h2>Испытания критика</h2><p>Пять игр по настоящему архиву. Сюрреализм в них не входит — его лучше читать целиком.</p></a>
 <a class="feat f3" href="story.html"><span class="mono">02 / лонгрид</span><h2>История и смысл</h2><p>От поста №1 «Legion TD 2» до ренессанса 2026.</p></a>
-<a class="feat f3" href="rubric/сюрреализм.html" style="background:linear-gradient(160deg,#1a2430,#12161d)"><span class="mono">03 / тексты</span><h2>Сюрреализм</h2><p>{n_sur} полных текстов, без сокращений.</p></a>
+<a class="feat f3" href="rubric/сюрреализм.html" style="background:linear-gradient(160deg,#1a2430,#12161d)"><span class="mono">03 / тексты</span><h2>Сюрреализм</h2><p>{n_sur} {plural(n_sur, "полный текст", "полных текста", "полных текстов")}, без сокращений.</p></a>
 <a class="feat f4" href="archive.html"><span class="mono">04 / летопись</span><h2>Полный архив</h2><p>ВКонтакте и Telegram, рубрики только по хэштегам.</p></a>
 </section>
 <section class="pg"><div class="sh"><h2>Зал славы</h2><a href="hall.html">Все обзоры знаменитостей →</a></div>
@@ -817,12 +975,21 @@ gret = emit_games.run(dict(
     page=page, esc=esc, excerpt=excerpt, rd=rd,
     GAMES_NAV=GAMES_NAV, PRAVDA_FAKES=PRAVDA_FAKES,
 ))
+# Data split (was one 2 MB data.js on every page). Each page loads only what it uses;
+# see DATA_FOR above. data.js is still written for backward compatibility
+# (old cached pages / external links) but no page includes it any more.
 data = {
     "celebs": gret["celebs"],
     "random": [p["id"] for p in arch],
     "games": gret["games"],
 }
 (OUT / "data.js").write_text("window.CS=" + json.dumps(data, ensure_ascii=False) + ";", encoding="utf-8")
+def _dj(v):
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+DATA_FILES["celebs"] = write_data("celebs.js", "(window.CS=window.CS||{}).celebs=" + _dj(gret["celebs"]) + ";")
+for g in ("igra", "year", "pravda", "times"):
+    DATA_FILES["game-" + g] = write_data(f"game-{g}.js",
+        "(function(C){(C.games=C.games||{})." + g + "=" + _dj(gret["games"][g]) + ";})(window.CS=window.CS||{});")
 print("games pools", gret["counts"])
 
 # ---------------- sitemap / robots / rss ----------------
@@ -830,6 +997,7 @@ urls = ["", "story.html", "hall.html", "games.html", "archive.html", "rubrics.ht
 urls += [u for u, _, _ in GAMES_NAV if u != "games.html"]
 urls = list(dict.fromkeys(urls))
 urls += [f"rubric/{k}.html" for k in rub_order]
+urls += [f"archive-page/{n}.html" for n in range(2, n_pages + 1)]
 urls += [f"post/{p['id']}.html" for p in arch]
 (OUT / "sitemap.xml").write_text(
     '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
@@ -844,7 +1012,7 @@ for p in reversed(arch):
         pub = format_datetime(datetime.fromisoformat(p["date"].replace("Z", "+00:00")))
     except Exception:
         continue
-    rss_items.append(f"<item><title>{esc(p['t'])}</title><link>{SITE}/post/{p['id']}.html</link><guid>{SITE}/post/{p['id']}.html</guid><pubDate>{pub}</pubDate><description>{esc(excerpt(p['text'],300))}</description></item>")
+    rss_items.append(f"<item><title>{esc(p['t'])}</title><link>{SITE}/post/{p['id']}.html</link><guid>{SITE}/post/{p['id']}.html</guid><pubDate>{pub}</pubDate><description>{esc(describe(p, 300) or p['t'])}</description></item>")
     if len(rss_items) >= 40: break
 (OUT / "rss.xml").write_text(
     '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Критики Steam</title>'
@@ -892,3 +1060,12 @@ notfound = """<section class="pg"><div class="ph1"><span class="kick">404</span>
     notfound,
     extra_head='<meta name="robots" content="noindex">',
 ), encoding="utf-8")
+
+
+# resolve data-file placeholders (pages are written before the data hashes are known)
+for f in [OUT / u for u in DATA_FOR]:
+    h = f.read_text(encoding="utf-8")
+    for k, v in DATA_FILES.items():
+        h = h.replace(f"__DATA_{k}__", v)
+    assert "__DATA_" not in h, f
+    f.write_text(h, encoding="utf-8")

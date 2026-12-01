@@ -13,7 +13,7 @@ from cslib import (TAG_RE, is_rubric, tag_key, tag_name, section_text,
 OUT = Path(os.environ.get("OUT_DIR") or TOOLS.parent)
 SRC = TOOLS / "source"
 # cache-busting tags: bump ASSET_V whenever v3.css / v3.js / games.js change
-ASSET_V = "m1"
+ASSET_V = "m2"
 HERO_V = "lg4"
 SITE = os.environ.get("SITE_URL", "https://criticssteam.github.io")
 M = ["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"]
@@ -1087,7 +1087,9 @@ notfound = """<section class="pg"><div class="ph1"><span class="kick">404</span>
 
 
 # resolve data-file placeholders (pages are written before the data hashes are known)
-for f in [OUT / u for u in DATA_FOR]:
+for f in sorted(set(OUT.glob("*.html")) | set((OUT / "games").glob("*.html"))):
+    if "__DATA_" not in f.read_text(encoding="utf-8"):
+        continue
     h = f.read_text(encoding="utf-8")
     for k, v in DATA_FILES.items():
         h = h.replace(f"__DATA_{k}__", v)

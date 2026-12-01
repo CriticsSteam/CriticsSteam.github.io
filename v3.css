@@ -248,7 +248,7 @@ iframe.emb, .video-frame{width:100%;aspect-ratio:16/9;border:0;border-radius:6px
 .pager-n{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
 .pager-n a,.pager-n b{min-width:34px;padding:6px 8px;text-align:center;border:1px solid var(--line);border-radius:10px;font:600 13px var(--mono);color:var(--mut)}
 .pager-n b{color:var(--ink);border-color:var(--blue)}
-.filt-reset{flex:none;cursor:pointer}
+.filt-reset{flex:none;cursor:pointer}.filt-reset[hidden]{display:none}
 .grid .empty{grid-column:1/-1;text-align:center;padding:30px 0}
 .reply-to{margin:6px 0 18px}
 a:focus-visible,button:focus-visible,input:focus-visible,.card:focus-visible{outline:2px solid var(--blue);outline-offset:3px}

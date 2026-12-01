@@ -257,7 +257,7 @@ class XmlAndLinks(unittest.TestCase):
             for m in re.finditer(r'(?<![\w-])(href|src|srcset)="([^"]+)"', h):
                 for u in (m.group(2).split(",") if m.group(1) == "srcset" else [m.group(2)]):
                     u = u.strip().split(" ")[0]
-                    if not u or re.match(r"^(https?:|mailto:|tg:|#|data:|javascript:)", u) or "__DATA_" in u:
+                    if not u or re.match(r"^(https?:|mailto:|tg:|#|data:|javascript:)", u):
                         continue
                     u = unquote(u.split("#")[0].split("?")[0])
                     if not u:

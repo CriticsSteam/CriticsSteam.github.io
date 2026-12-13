@@ -182,6 +182,11 @@ def clean_tg(h):
             e["href"] = href; e["target"] = "_blank"; e["rel"] = "noopener"
     return str(s)
 
+# Owner-requested title fixes (tools/source/title_overrides.json): title only, text untouched.
+TITLE_OVR = {}
+if (SRC / "title_overrides.json").exists():
+    TITLE_OVR = json.load(open(SRC / "title_overrides.json", encoding="utf-8"))["titles"]
+
 def title_of(p):
     t = p["text"] or ""
     m = re.search(r"(?:»|>>)\s*([^\n#]{2,80})", t)
@@ -370,7 +375,7 @@ for p in vk["posts"]:
         "links": p.get("links") or [],
         "reposts": p.get("reposts") or [],
     }
-    item["t"] = title_of(item)
+    item["t"] = TITLE_OVR.get(item["id"]) or title_of(item)
     item["vk_videos"] = p.get("vk_videos") or []
     if is_halyava(item["text"], item["rubrics"]):
         continue
@@ -425,7 +430,7 @@ for p in tg["posts"]:
         "links": p.get("links") or [],
         "corrected": p["id"] in TG_CORR,
     }
-    item["t"] = title_of(item)
+    item["t"] = TITLE_OVR.get(item["id"]) or title_of(item)
     item["poll"] = p.get("poll")
     item["document"] = p.get("document")
     item["vk_videos"] = []

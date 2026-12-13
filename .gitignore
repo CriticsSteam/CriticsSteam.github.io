@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 exports/zombie-farm/media/
 exports/*.zip
+browser-shots/

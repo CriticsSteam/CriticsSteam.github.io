@@ -3,7 +3,12 @@ const CS=window.CS=window.CS||{};CS.celebs=CS.celebs||[];
 const PRE=/\/games\//.test(location.pathname)?'../':'';
 // tiny on-demand script loader (works on GitHub Pages and from file://)
 const _ld={};
-function loadScript(src){if(!_ld[src])_ld[src]=new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.async=true;s.onload=ok;s.onerror=()=>{delete _ld[src];no(new Error('load '+src))};document.head.appendChild(s)});return _ld[src]}
+// A failed / timed-out / empty load is never cached: the next call starts a fresh request.
+function loadScript(src,check,ms){if(!_ld[src])_ld[src]=new Promise((ok,no)=>{const s=document.createElement('script');let done=false,t=0;
+ const fail=m=>{if(done)return;done=true;clearTimeout(t);delete _ld[src];s.remove();no(new Error(m+' '+src))};
+ if(ms)t=setTimeout(()=>fail('timeout'),ms);
+ s.onload=()=>{if(done)return;if(check&&!check()){fail('empty');return}done=true;clearTimeout(t);ok()};
+ s.onerror=()=>fail('load');s.src=src;s.async=true;document.head.appendChild(s)});return _ld[src]}
 // Russian plural: plural(5,'пост','поста','постов') -> 'постов'
 function plural(n,one,few,many){n=Math.abs(n)%100;const d=n%10;if(n>10&&n<20)return many;if(d===1)return one;if(d>=2&&d<=4)return few;return many}
 window.csPlural=plural;
@@ -19,12 +24,23 @@ if(ag){
  const era=document.getElementById('vkEra');
  const M=['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
  const st={f:'all',y:'all',s:'all',q:''};
- let list=null,shown=ag.children.length,mode='static',tok=0;
+ let list=null,shown=ag.children.length,mode='static',tok=0,moreBusy=false;
  const esc=t=>String(t==null?'':t).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#x27;'})[ch]);
  const norm=t=>(t||'').toLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
  const rd=d=>{if(!d)return'';const p=d.split('-');return (+p[2])+' '+M[+p[1]-1]+' '+p[0]};
- const archData=()=>loadScript(ag.dataset.arch).then(()=>window.CS_ARCHIVE);
- const idxData=()=>loadScript(ag.dataset.idx).then(()=>window.CS_SEARCH);
+ const LOAD_MS=30000;
+ const archData=()=>loadScript(ag.dataset.arch,()=>!!window.CS_ARCHIVE,LOAD_MS).then(()=>window.CS_ARCHIVE);
+ const idxData=()=>loadScript(ag.dataset.idx,()=>!!window.CS_SEARCH,LOAD_MS).then(()=>window.CS_SEARCH);
+ // load error: clear message + retry button (status line under the counter)
+ let errBox=null;
+ function hideError(){if(errBox)errBox.style.display='none'}
+ function showError(what,retry){
+  if(!errBox){errBox=document.createElement('p');errBox.className='nt load-err';errBox.id='loadErr';errBox.setAttribute('role','alert');
+   errBox.innerHTML='<span></span> <button type="button" class="ghost sm" id="loadRetry">Повторить</button>';(c||ag).insertAdjacentElement('afterend',errBox)}
+  errBox.firstChild.textContent='Не удалось загрузить '+what+'. Проверьте соединение и попробуйте ещё раз.';
+  errBox.style.display='';const b=errBox.querySelector('button');b.onclick=()=>{hideError();retry()};
+  if(c)c.textContent='Ошибка загрузки';
+ }
  function cardHTML(r,A){
   const [id,t,d,prim,rubs,date,views,video,img,imgf,cover]=r;const lbl=esc(A.rub[prim]||prim);const vid=video?' vid':'';let media;
   if(img){const ext=(imgf==='w'||imgf==='W')?'.webp':'.jpg',th=(imgf==='w'||imgf==='j');
@@ -50,8 +66,10 @@ if(ag){
  async function run(){
   const my=++tok;syncUI();
   if(!active()&&mode==='static'){count(+(c&&c.dataset.total)||0);return}
-  if(c)c.textContent='Загрузка…';
-  const A=await archData();const words=norm(st.q).split(' ').filter(Boolean);const IDX=words.length?await idxData():null;
+  if(c)c.textContent='Загрузка…';hideError();
+  const words=norm(st.q).split(' ').filter(Boolean);let A,IDX=null,what='архив';
+  try{A=await archData();if(words.length){what='поисковый индекс';IDX=await idxData()}}
+  catch(e){if(my===tok)showError(what,run);return}
   if(my!==tok)return;
   const out=[];const P=A.posts;
   for(let i=0;i<P.length;i++){const r=P[i];
@@ -71,15 +89,26 @@ if(ag){
  document.querySelectorAll('.chip[data-s]').forEach(b=>b.addEventListener('click',()=>{st.s=b.dataset.s;run()}));
  if(reset)reset.addEventListener('click',resetAll);
  let qt=0;if(q){q.addEventListener('input',()=>{clearTimeout(qt);qt=setTimeout(()=>{st.q=q.value.trim();run()},180)});
-  q.addEventListener('focus',()=>{archData();idxData()},{once:true});}
- if(more)more.addEventListener('click',async e=>{e.preventDefault();more.setAttribute('aria-busy','true');const A=await archData();
-  if(!list){list=A.posts.map((_,i)=>i);mode='dynamic'}renderMore(A);more.removeAttribute('aria-busy')});
+  q.addEventListener('focus',()=>{archData().catch(()=>{});idxData().catch(()=>{})},{once:true});}
+ // "Показать ещё": one load at a time; a filter/query change (new tok) makes a pending result stale
+ async function loadMore(){
+  if(moreBusy)return;moreBusy=true;const my=tok;more.setAttribute('aria-busy','true');hideError();
+  try{const A=await archData();if(my!==tok)return;
+   if(!list){list=A.posts.map((_,i)=>i);mode='dynamic'}renderMore(A)}
+  catch(e){if(my===tok)showError('архив',loadMore)}
+  finally{moreBusy=false;more.removeAttribute('aria-busy')}
+ }
+ if(more)more.addEventListener('click',e=>{e.preventDefault();loadMore()});
  const params=new URLSearchParams(location.search);
  st.q=(params.get('q')||'').trim();if(q)q.value=st.q;
  const r0=params.get('r')||'all';st.f=r0;
  const y0=params.get('y')||'all';st.y=/^\d{4}$/.test(y0)?y0:'all';
  const s0=params.get('src')||(location.hash==='#vk'?'vk':'all');st.s=(s0==='vk'||s0==='tg')?s0:'all';
- if(st.f!=='all')archData().then(A=>{if(A.alias&&A.alias[st.f])st.f=A.alias[st.f];run()});else run();
+ function start(){
+  if(st.f==='all')return run();
+  archData().then(A=>{if(A.alias&&A.alias[st.f])st.f=A.alias[st.f];run()},()=>{syncUI();showError('архив',start)});
+ }
+ start();
 }
 // free filter
 const fl=document.getElementById('fl');

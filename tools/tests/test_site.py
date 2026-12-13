@@ -277,6 +277,59 @@ class ZombieFarm(unittest.TestCase):
             for m in x["media"]:
                 self.assertTrue((ROOT / m["site_path"]).exists(), m["site_path"])
 
+    def test_export_has_no_side_effects(self):
+        """Running the export must not touch any site file (only its --out / --zip)."""
+        import os, tempfile
+
+        def snap():
+            out = {}
+            for f in ROOT.rglob("*"):
+                rel = f.relative_to(ROOT).as_posix()
+                if rel.startswith((".git/", "exports/")) or "__pycache__" in rel or not f.is_file():
+                    continue
+                st = f.stat()
+                out[rel] = (st.st_size, st.st_mtime_ns)
+            return out
+
+        before = snap()
+        with tempfile.TemporaryDirectory() as td:
+            r = subprocess.run([sys.executable, str(TOOLS / "export_zombie_farm.py"), "--out", f"{td}/zf", "--zip", f"{td}/zf.zip"],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            d = json.loads(Path(f"{td}/zf/zombie-farm.json").read_text(encoding="utf-8"))
+            self.assertEqual(d["count"], 132)
+            committed = json.loads((ROOT / "exports" / "zombie-farm" / "zombie-farm.json").read_text(encoding="utf-8"))
+            self.assertEqual(d, committed, "export is not repeatable / committed export is stale")
+        after = snap()
+        changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+        self.assertEqual(changed, [])
+
+
+class ClientScript(unittest.TestCase):
+    """Static regression checks for v3.js (behaviour is covered by browser_test.py)."""
+    js = (ROOT / "v3.js").read_text(encoding="utf-8")
+
+    def test_failed_loads_are_not_cached(self):
+        self.assertIn("delete _ld[src]", self.js)
+        self.assertIn("fail('timeout')", self.js)
+        self.assertIn("fail('empty')", self.js)
+
+    def test_error_ui_and_guards(self):
+        for s in ("Не удалось загрузить", "Повторить", "if(moreBusy)return", "finally{moreBusy=false;more.removeAttribute('aria-busy')}", "if(my!==tok)return"):
+            self.assertIn(s, self.js)
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_js_syntax(self):
+        for f in ["v3.js", "games.js"] + [f"data/{p.name}" for p in (ROOT / "data").glob("*.js")]:
+            r = subprocess.run(["node", "--check", str(ROOT / f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f + r.stderr)
+
+    def test_cache_tag(self):
+        h = (ROOT / "archive.html").read_text(encoding="utf-8")
+        tag = re.search(r'^ASSET_V = "([^"]+)"', (TOOLS / "build.py").read_text(encoding="utf-8"), re.M).group(1)
+        self.assertIn(f"v3.js?v={tag}", h)
+        self.assertIn(f"v3.css?v={tag}", h)
+
 
 if __name__ == "__main__":
     unittest.main()

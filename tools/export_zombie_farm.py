@@ -33,7 +33,9 @@ def sha256(path):
 def load_arch():
     with tempfile.TemporaryDirectory() as td:
         dump = Path(td) / "arch.json"
-        env = dict(os.environ, CS_DUMP_ARCH=str(dump), OUT_DIR=str(ROOT))
+        # read-only run of the generator: it stops right after loading the data
+        # (before any page or data file is written); no .pyc files in the repo
+        env = dict(os.environ, CS_DUMP_ARCH=str(dump), OUT_DIR=str(ROOT), PYTHONDONTWRITEBYTECODE="1")
         subprocess.run([sys.executable, str(TOOLS / "build.py")], check=True, env=env, stdout=subprocess.DEVNULL)
         return json.loads(dump.read_text(encoding="utf-8"))
 

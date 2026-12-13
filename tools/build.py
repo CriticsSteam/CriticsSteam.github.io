@@ -13,7 +13,7 @@ from cslib import (TAG_RE, is_rubric, tag_key, tag_name, section_text,
 OUT = Path(os.environ.get("OUT_DIR") or TOOLS.parent)
 SRC = TOOLS / "source"
 # cache-busting tags: bump ASSET_V whenever v3.css / v3.js / games.js change
-ASSET_V = "m2"
+ASSET_V = "m3"
 HERO_V = "lg4"
 SITE = os.environ.get("SITE_URL", "https://criticssteam.github.io")
 M = ["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"]

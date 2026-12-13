@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python dependencies
+        run: pip install beautifulsoup4 pillow playwright
+
+      - name: JavaScript syntax check
+        run: |
+          for f in v3.js games.js data/*.js; do node --check "$f"; done
+
+      - name: Rebuild the site with the generator
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 tools/build.py
+
+      - name: Generated files must be committed (no diff after rebuild)
+        run: |
+          git status --short | head -50
+          git diff --exit-code --stat
+
+      - name: Python tests (archive integrity, rubrics, RSS/sitemap, links, plural incl. JS, export)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tools/tests -v
+
+      - name: Zombie Farm export check and no side effects
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 tools/export_zombie_farm.py --check
+          git diff --exit-code --stat
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+      - name: Install Chromium for Playwright
+        run: python3 -m playwright install --with-deps chromium
+
+      - name: Browser tests (desktop + mobile, slow network, load failure + retry)
+        env:
+          SHOTS: browser-shots
+        run: python3 tools/tests/browser_test.py
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-shots
+          path: browser-shots
+          if-no-files-found: ignore

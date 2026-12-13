@@ -45,6 +45,11 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -m unittest discover -s tools/tests -v
 
+      - name: Rubric merge audit (original hashtags vs rubric pages, index, archive, search, manifest)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 tools/audit_rubrics.py
+
       - name: Zombie Farm export check and no side effects
         env:
           PYTHONDONTWRITEBYTECODE: "1"

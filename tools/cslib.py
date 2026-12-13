@@ -27,11 +27,18 @@ def tag_key(raw):
     return tag_name(raw).casefold()
 
 
+# Rubric names that are rubrics even WITHOUT the @criticssteam suffix. Explicit allowlist:
+# only these two names, so unrelated hashtags never become rubrics.
+# (vk-156, vk-229, vk-231, vk-233 use "#ИностранныйОбзор", vk-961 uses "#Интерактив".)
+SUFFIXLESS_RUBRICS = {"иностранныйобзор", "интерактив"}
+
+
 def is_rubric(raw):
     t = raw.lstrip("#")
     if re.search(r"@criticssteam", t, re.I):
         return True
-    return tag_key(t) in KNOWN_RUBRICS
+    k = tag_key(t)
+    return k in KNOWN_RUBRICS or k in SUFFIXLESS_RUBRICS
 
 
 def section_text(html):

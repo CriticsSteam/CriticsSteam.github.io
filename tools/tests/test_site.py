@@ -205,6 +205,110 @@ class Rubrics(unittest.TestCase):
         self.assertGreaterEqual(found, 2)
 
 
+# Exact numbers of the rubric audit (original VK + Telegram data with tg_corrections applied).
+# alias -> (target, correct tag, typo tag, both, unique after merge, typo post ids,
+#           count on the live site BEFORE the merge was released (old main), typo rubric page before)
+AUDIT = {
+    "ягдексобзор": ("яндексобзор", 235, 1, 0, 236, ["vk-698"], 235, 1),
+    "честныйобзо": ("честныйобзор", 82, 1, 0, 83, ["vk-78"], 82, 1),
+    "обзорызнамеитостей": ("обзорызнаменитостей", 968, 2, 0, 970, ["vk-594", "vk-595"], 969, 2),
+    "историческийобзор": ("историческиеобзоры", 79, 2, 0, 81, ["tg-370", "vk-2178"], 79, 2),
+}
+
+
+class RubricAudit(unittest.TestCase):
+    """Exact counts and the exact presence of every typo post in every section of the site."""
+
+    @classmethod
+    def setUpClass(cls):
+        import audit_rubrics
+        cls.ar = audit_rubrics
+        cls.pairs = audit_rubrics.pair_table()
+        cls.st = audit_rubrics.site_state()
+        cls.arch = {r[0]: r for r in cls.st["A"]["posts"]}
+
+    def test_source_numbers(self):
+        self.assertEqual(set(self.pairs), set(AUDIT))
+        for alias, (target, good, bad, both, uniq, ids, _b, _bb) in AUDIT.items():
+            d = self.pairs[alias]
+            self.assertEqual((d["target"], d["good"], d["bad"], d["both"], d["unique"], d["bad_ids"]),
+                             (target, good, bad, both, uniq, ids), alias)
+            self.assertEqual(d["good"] + d["bad"] - d["both"], d["unique"])
+
+    def test_old_site_numbers(self):
+        base = BASE["rub_count"]
+        for alias, (target, *_x, before, before_typo) in AUDIT.items():
+            self.assertEqual(base[target], before, target)
+            self.assertEqual(base[alias], before_typo, alias)
+
+    def test_final_counts_in_every_section(self):
+        for alias, (target, _g, _b, _both, uniq, ids, _o, _p) in AUDIT.items():
+            self.assertEqual(MAN["rub_count"][target], uniq, target)
+            self.assertEqual(self.st["rub_index"][target], uniq, target)            # rubrics.html
+            self.assertEqual(len(self.st["pages"][target]), uniq, target)           # rubric/<k>.html cards
+            self.assertEqual(len(set(self.st["pages"][target])), uniq, target)      # no duplicates
+            self.assertEqual(sum(target in r[4].split() for r in self.arch.values()), uniq, target)  # archive.js filter
+            if target in self.st["chips"]:
+                self.assertEqual(self.st["chips"][target], uniq, target)          # archive filter chip
+            for k in (alias,):
+                self.assertNotIn(k, MAN["rub_count"])
+                self.assertNotIn(k, self.st["rub_index"])
+        self.assertEqual(MAN["rub_count"]["яндексобзор"], 236)
+
+    def test_typo_posts_present_on_correct_rubric(self):
+        for alias, (target, *_x, ids, _o, _p) in AUDIT.items():
+            for pid in ids:
+                self.assertIn(pid, self.st["pages"][target], (pid, target))                 # rubric page HTML
+                row = self.arch[pid]
+                self.assertIn(target, row[4].split(), pid)                                  # archive filter data
+                self.assertNotIn(alias, row[4].split(), pid)
+                post = (ROOT / "post" / f"{pid}.html").read_text(encoding="utf-8")
+                self.assertRegex(post, rf'href="\.\./rubric/{target}\.html">#')              # tag link -> canonical
+        self.assertIn("#ЯгдексОбзор", (ROOT / "post" / "vk-698.html").read_text(encoding="utf-8"))
+        self.assertIn("#ЧестныйОбзо<", (ROOT / "post" / "vk-78.html").read_text(encoding="utf-8"))
+
+    def test_typo_posts_in_search_index(self):
+        S = self.st["S"]
+        order = [r[0] for r in self.st["A"]["posts"]]
+        for alias, (target, *_x, ids, _o, _p) in AUDIT.items():
+            pretty = self.st["A"]["rub"][target].lower()
+            for pid in ids:
+                line = S[order.index(pid)]
+                self.assertIn(pretty, line, pid)       # found by the canonical rubric name
+                self.assertIn(alias, line, pid)        # still found by the original typo hashtag
+        found = [order[i] for i, line in enumerate(S) if "ягдексобзор" in line]
+        self.assertEqual(found, ["vk-698"])
+
+    def test_old_urls_redirect(self):
+        for alias, (target, *_x) in AUDIT.items():
+            h = (ROOT / "rubric" / f"{alias}.html").read_text(encoding="utf-8")
+            self.assertIn(f'http-equiv="refresh" content="0;url={target}.html"', h)
+            self.assertIn(f'rel="canonical" href="{SITE}/rubric/{target}.html"', h)
+            self.assertEqual(len(re.findall(r'class="card"', h)), 0)
+            self.assertIn(f'"{alias}": "{target}"', json.dumps(self.st["A"]["alias"], ensure_ascii=False))
+
+    def test_sitemap_has_target_not_alias(self):
+        sm = (ROOT / "sitemap.xml").read_text(encoding="utf-8")
+        for alias, (target, *_x) in AUDIT.items():
+            self.assertIn(f"/rubric/{target}.html", sm)
+            self.assertNotIn(f"/rubric/{alias}.html", sm)
+
+    def test_whole_archive_matches_original_hashtags(self):
+        problems = self.ar.problems()
+        self.assertEqual(problems, [])
+
+    def test_generator_invariant_is_in_build(self):
+        src = (TOOLS / "build.py").read_text(encoding="utf-8")
+        self.assertIn("alias rubric survived", src)
+
+    def test_variant_candidates_are_reported_not_merged(self):
+        vc = self.ar.variant_candidates()
+        self.assertEqual({k: sorted(v) for k, v in vc["spelled_right_but_not_a_rubric"].items()},
+                         {"иностранныйобзор": ["vk-156", "vk-229", "vk-231", "vk-233"], "интерактив": ["vk-961"]})
+        self.assertEqual({frozenset((a, b)) for a, b, _ in vc["close_rubric_pairs"]},
+                         {frozenset((t, a)) for a, (t, *_x) in AUDIT.items()})
+
+
 class Telegram(unittest.TestCase):
     def test_tg545(self):
         h = (ROOT / "post" / "tg-545.html").read_text(encoding="utf-8")

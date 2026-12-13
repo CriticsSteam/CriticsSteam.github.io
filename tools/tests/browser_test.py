@@ -11,7 +11,7 @@ and a mobile viewport, prints a JSON report and exits 1 on any failure.
 Scenarios: load-more, full-text search, combined filters + URL, reset,
 slow connection (delayed data), concurrent "Показать ещё", filter change
 during a pending load, archive/search-index load failure + retry, stale
-search results, Telegram video facade, static pagination, JS errors.
+search results, Telegram video facade, static pagination, merged-rubric presence of the typo posts, JS errors.
 """
 import functools, http.server, json, os, socketserver, sys, threading, time, traceback
 from pathlib import Path
@@ -194,6 +194,54 @@ def run_all():
                 pg.unroute(ARCH)
                 pg.click("#loadRetry"); wait_cnt("Найдено: 236 ")
 
+            # rubric merges: alias -> (target, unique count after merge, typo post ids)
+            MERGED = {"ягдексобзор": ("яндексобзор", 236, ["vk-698"]),
+                      "честныйобзо": ("честныйобзор", 83, ["vk-78"]),
+                      "обзорызнамеитостей": ("обзорызнаменитостей", 970, ["vk-594", "vk-595"]),
+                      "историческийобзор": ("историческиеобзоры", 81, ["tg-370", "vk-2178"])}
+
+            def load_all_in_archive(path):
+                pg.goto(B + path, wait_until="load")
+                pg.wait_for_function("document.getElementById('cnt').textContent.startsWith('Найдено')")
+                for _ in range(30):
+                    if not pg.locator("#more").is_visible():
+                        break
+                    pg.click("#more")
+                    pg.wait_for_function("!document.getElementById('more').hasAttribute('aria-busy')")
+                return ids()
+
+            def s_merged_rubrics():
+                for alias, (target, n, typo) in MERGED.items():
+                    # 1. the static rubric page really lists (and shows) every typo post
+                    pg.goto(B + quote(f"rubric/{target}.html"), wait_until="load")
+                    hrefs = pg.eval_on_selector_all(".card", "els=>els.map(e=>e.getAttribute('href'))")
+                    check(len(hrefs) == n and len(set(hrefs)) == n, f"{target}: {len(hrefs)} cards, expected {n}")
+                    for pid in typo:
+                        c = pg.locator(f".card[href='../post/{pid}.html']")
+                        check(c.count() == 1 and c.first.is_visible(), f"{pid} missing/hidden on rubric/{target}.html")
+                    # 2. archive filter by the canonical key and by the old key (deep link) gives the same full list
+                    for key in (target, alias):
+                        got = load_all_in_archive("archive.html?r=" + quote(key))
+                        check(cnt().startswith(f"Найдено: {n} "), f"archive r={key}: {cnt()}")
+                        check(len(got) == n and len(set(got)) == n, f"archive r={key}: {len(got)} cards")
+                        for pid in typo:
+                            check(f"post/{pid}.html" in got, f"{pid} missing in archive r={key}")
+                    # 3. the old typo URL redirects to the canonical rubric
+                    pg.goto(B + quote(f"rubric/{alias}.html"), wait_until="load")
+                    pg.wait_for_url(lambda u: u.endswith(quote(f"rubric/{target}.html")), timeout=10000)
+                # 4. search by the original typo hashtag finds the post; by the rubric name finds all
+                got = load_all_in_archive("archive.html?q=" + quote("ягдексобзор"))
+                check(got == ["post/vk-698.html"], got)
+                got = load_all_in_archive("archive.html?q=" + quote("яндексобзор"))
+                check(len(got) == 236 and "post/vk-698.html" in got, f"search яндексобзор: {len(got)}")
+                # 5. rubric index shows the merged counts and no typo rubrics
+                pg.goto(B + "rubrics.html", wait_until="load")
+                txt = pg.inner_text("body")
+                for alias, (target, n, _t) in MERGED.items():
+                    check(pg.locator(f"a[href='rubric/{quote(target)}.html'] b, a[href='rubric/{target}.html'] b").first.inner_text() == str(n), f"index count of {target}")
+                    check(pg.locator(f"a[href='rubric/{quote(alias)}.html'], a[href='rubric/{alias}.html']").count() == 0, f"typo rubric {alias} listed in index")
+                shot("merged_rubrics")
+
             def s_pages():
                 for path in ("index.html", "archive-page/2.html", "rubric/сюрреализм.html", "games/igra.html", "404.html"):
                     r = pg.goto(B + quote(path), wait_until="load")
@@ -208,7 +256,8 @@ def run_all():
             for name, fn in (("load_more", s_load_more), ("search_filters_url_reset", s_search), ("slow_concurrent_more", s_slow),
                              ("filter_during_pending_more", s_filter_during_load), ("stale_search", s_stale_search),
                              ("archive_load_failure_retry", s_fail_archive), ("search_index_failure_retry", s_fail_index),
-                             ("deeplink_failure_retry", s_fail_deeplink), ("pages_pager_tg_video", s_pages)):
+                             ("deeplink_failure_retry", s_fail_deeplink), ("merged_rubrics", s_merged_rubrics),
+                             ("pages_pager_tg_video", s_pages)):
                 scenario(name, fn)
                 DELAY.clear()
                 try:

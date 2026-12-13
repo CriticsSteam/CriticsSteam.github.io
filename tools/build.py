@@ -441,6 +441,15 @@ for p in tg["posts"]:
 arch.sort(key=lambda p: (p["date"] or "", p["id"]))
 byid = {p["id"]: p for p in arch}
 
+# Rubric-merge invariant (see tools/audit_rubrics.py): every rubric hashtag in the original text
+# must end up in the post's rubric list under its canonical name, and no typo variant (alias)
+# may survive as a rubric of its own. Fails the build instead of silently shipping a split rubric.
+for _p in arch:
+    _want = canon_rubrics([tag_key("#" + n) for n in TAG_RE.findall(_p["text"] or "") if is_rubric("#" + n)])
+    assert sorted(_p["rubrics"]) == sorted(_want), f'{_p["id"]}: rubrics {_p["rubrics"]} != hashtags {_want}'
+    assert not set(_p["rubrics"]) & set(RUBRIC_ALIASES), f'{_p["id"]}: alias rubric survived {_p["rubrics"]}'
+    assert canon_rubric(_p["primary"]) == _p["primary"], f'{_p["id"]}: non-canonical primary {_p["primary"]}'
+
 def write_data(name, var_js):
     """Write data/<name> and return its URL with a content-hash cache tag."""
     (OUT / "data").mkdir(exist_ok=True)

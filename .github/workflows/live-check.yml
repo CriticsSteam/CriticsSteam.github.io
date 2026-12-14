@@ -1,0 +1,50 @@
+name: Live site check
+
+# Verifies the PUBLISHED GitHub Pages site against the repository: every file must answer
+# HTTP 200, be non-empty and byte-identical to the repo, and every image must decode.
+# Runs after each Pages deployment (workflow_run) and manually. It never runs on pull requests,
+# so it cannot block normal PR CI. A real failure makes the job FAIL (red run, error
+# annotation and a summary on the run page); there is no continue-on-error.
+# Note: workflow_run and workflow_dispatch only work once this file is on the default branch.
+on:
+  workflow_dispatch:
+  workflow_run:
+    # The deploy workflow is "pages build and deployment" (run name; API/CLI list it as
+    # pages-build-deployment). Both spellings are listed so the trigger cannot silently miss.
+    workflows: ["pages build and deployment", "pages-build-deployment"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    # after a deployment: only if it succeeded (a failed deploy has its own red run)
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # check the commit that was deployed, not whatever main is now
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install beautifulsoup4 pillow
+      - name: Let the CDN settle after a deployment
+        if: github.event_name == 'workflow_run'
+        run: sleep 120
+      - name: Every published file is served non-empty, byte-for-byte, images decode
+        # transient network errors are retried inside the script (3 tries per file);
+        # HTTP errors, empty bodies and content differences fail the job.
+        run: python3 tools/check_live_site.py --json live-site.json
+      - name: Every referenced image is served and decodes
+        if: always()
+        run: python3 tools/check_images.py --live --json live-images.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-check
+          path: live-*.json
+          if-no-files-found: ignore

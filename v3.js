@@ -357,3 +357,23 @@ document.querySelectorAll('.vfacade').forEach(el=>{
     document.querySelectorAll('.nav-drop.open').forEach(d=>{d.classList.remove('open');const b=d.querySelector('.nav-drop-btn');if(b)b.setAttribute('aria-expanded','false')});
   });
 })();
+
+/* Image fallback: if a post/card picture fails (network error, empty or corrupt file),
+   retry once with the other size from its srcset, then once more with a cache-busting
+   query; after that it is marked .img-fail (alt text stays visible). Capture phase,
+   because error events do not bubble; also covers cards rendered later by the archive.
+   Pictures that already failed before this script ran (eager images) are retried too. */
+(()=>{
+  const name=u=>(u||'').split('?')[0].split('/').pop();
+  const retry=i=>{
+    const n=+(i.dataset.retry||0);if(n>=2){i.classList.add('img-fail');return}
+    i.dataset.retry=n+1;
+    const cur=name(i.currentSrc||i.src);
+    const cands=(i.getAttribute('srcset')||'').split(',').map(s=>s.trim().split(/\s+/)[0]).filter(Boolean);
+    let next=cands.find(u=>name(u)!==cur)||i.getAttribute('src');
+    if(n===1)next=(i.getAttribute('src')||next).split('?')[0]+'?r='+Date.now();
+    i.removeAttribute('srcset');i.removeAttribute('sizes');i.src=next;
+  };
+  addEventListener('error',e=>{const i=e.target;if(i instanceof HTMLImageElement&&i.classList.contains('picimg'))retry(i)},true);
+  document.querySelectorAll('img.picimg').forEach(i=>{if(i.complete&&i.naturalWidth===0&&(i.currentSrc||i.src))retry(i)});
+})();

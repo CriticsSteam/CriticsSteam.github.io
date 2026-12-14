@@ -162,3 +162,122 @@ def summarize(text, n=160, kind_label=None, title=None):
     out = _LEAD_SEP.sub("", out)
     out = re.sub(r"\s+", " ", out).strip()
     return _clip(out, n)
+
+
+# --------------------------------------------- display cleanup of imported HTML
+# Applied only when HTML pages / summaries are generated. The source JSON
+# (tools/source/*.json) and the post text stored in the archive are never changed.
+import html as _html
+
+# VK wiki-markup links: [https://vk.com/...|text], [vk.com/...|text], [id123|Name], [club123|Name], ...
+VK_MARKUP_RE = re.compile(
+    r"\[((?:https?://|(?:m\.)?vk\.com/)[^\[\]|\s<>\"]+|(?:id|club|public|event)\d+)\|([^\[\]<>\n]{1,300})\]")
+_BARE_URL_RE = re.compile(r"https?://[^\s<>\"\[\]|]+")
+_TRAIL = ".,;:!?)»\"'"
+
+
+def vk_markup_target(t):
+    """Absolute http(s) URL for a VK markup target, or None if it is not safe to link."""
+    t = _html.unescape(t)
+    if re.fullmatch(r"(?:id|club|public|event)\d+", t):
+        return "https://vk.com/" + t
+    if re.match(r"(?:m\.)?vk\.com/", t):
+        t = "https://" + t
+    if not re.match(r"https?://[^\s/]+", t):
+        return None
+    return t
+
+
+def _a(href, label_html):
+    return (f'<a href="{_html.escape(href, quote=True)}" target="_blank" rel="noopener">'
+            f'{label_html}</a>')
+
+
+def _convert_text(seg, stats):
+    """Convert VK markup and bare URLs in one text segment (outside any <a>)."""
+    out, pos = [], 0
+    combo = re.compile(VK_MARKUP_RE.pattern + r"|" + _BARE_URL_RE.pattern)
+    for m in combo.finditer(seg):
+        out.append(seg[pos:m.start()])
+        if m.group(1):  # [target|label]
+            href = vk_markup_target(m.group(1))
+            label = _html.escape(_html.unescape(m.group(2)), quote=False)
+            if href and not label.strip():
+                # blank label ([id1| ]): an invisible mention; keep the whitespace, no empty link
+                out.append(label)
+                stats["blank_mentions"] = stats.get("blank_mentions", 0) + 1
+            elif href:
+                out.append(_a(href, label))
+                stats["vk_links"] = stats.get("vk_links", 0) + 1
+            else:
+                out.append(m.group(0))
+        else:  # bare URL in text
+            url = m.group(0)
+            tail = ""
+            while url and url[-1] in _TRAIL:
+                tail = url[-1] + tail
+                url = url[:-1]
+            if url.endswith("&amp") or len(url) < 12:
+                out.append(m.group(0))
+            else:
+                out.append(_a(_html.unescape(url), url) + tail)
+                stats["bare_urls"] = stats.get("bare_urls", 0) + 1
+        pos = m.end()
+    out.append(seg[pos:])
+    return "".join(out)
+
+
+POLL_NOTE = ('<p class="nt poll-note">📊 К публикации был прикреплён опрос ВКонтакте — '
+             'в выгрузке архива сохранилась только отметка о нём.</p>')
+
+
+def clean_post_html(h, gallery_remote=(), stats=None):
+    """Display cleanup of one post's imported HTML (VK export or Telegram).
+
+    Only confirmed technical leftovers are touched; the author's words stay as they are:
+      * empty <a> wrappers pointing at a VK photo that is already shown in the gallery
+        (the export's photo attachment link) are removed;
+      * other empty links (only whitespace inside) are unwrapped, the whitespace stays;
+      * the VK export marker <s>poll</s> becomes a short site note;
+      * VK wiki-markup links [url|text], [id1|Name], [club1|Name] become real links;
+      * bare http(s) URLs in the text become links (the visible text is the URL itself).
+    """
+    stats = {} if stats is None else stats
+    if not h:
+        return h
+    remote = {_html.unescape(u) for u in gallery_remote}
+
+    def empty_a(m):
+        href = re.search(r'href="([^"]*)"', m.group(1))
+        href = _html.unescape(href.group(1)) if href else ""
+        if href in remote:
+            stats["dup_photo_links"] = stats.get("dup_photo_links", 0) + 1
+            return ""
+        stats["empty_links"] = stats.get("empty_links", 0) + 1
+        return m.group(2)
+
+    h = re.sub(r"<a\b([^>]*)>(\s*)</a>", empty_a, h)
+    n = len(re.findall(r"<s>poll</s>", h))
+    if n:
+        stats["poll_markers"] = stats.get("poll_markers", 0) + n
+        h = h.replace("<s>poll</s>", POLL_NOTE)
+    # text segments outside tags and outside <a>…</a>
+    parts = re.split(r"(<[^>]+>)", h)
+    depth = 0
+    for i, part in enumerate(parts):
+        if part.startswith("<"):
+            if re.match(r"<a\b", part, re.I):
+                depth += 1
+            elif re.match(r"</a\s*>", part, re.I):
+                depth = max(0, depth - 1)
+            continue
+        if depth == 0 and part:
+            parts[i] = _convert_text(part, stats)
+    return "".join(parts)
+
+
+def display_text(text):
+    """Plain text for summaries / search: VK markup [x|label] -> label, final 'poll' marker dropped."""
+    t = VK_MARKUP_RE.sub(lambda m: m.group(2), text or "")
+    t = re.sub(r"\n\s*poll\s*$", "\n", t)
+    return t

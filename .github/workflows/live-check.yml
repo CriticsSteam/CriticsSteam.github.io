@@ -1,0 +1,35 @@
+name: Live site check
+
+# Optional, not required for merging: compares the published GitHub Pages site with the
+# repository (empty/missing files, images that do not decode). Run manually or after a deploy.
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["pages-build-deployment"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install beautifulsoup4 pillow
+      - name: Every published file is served byte-for-byte
+        run: python3 tools/check_live_site.py --json live-site.json
+      - name: Every referenced image is served and decodes
+        if: always()
+        run: python3 tools/check_images.py --live --json live-images.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-check
+          path: live-*.json
+          if-no-files-found: ignore

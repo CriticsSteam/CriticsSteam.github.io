@@ -58,6 +58,11 @@ jobs:
           git diff --exit-code --stat
           test -z "$(git status --porcelain --untracked-files=all)"
 
+      - name: Image availability of the built site (every referenced image exists, right format, decodes)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 tools/check_images.py
+
       - name: Install Chromium for Playwright
         run: python3 -m playwright install --with-deps chromium
 
@@ -65,6 +70,11 @@ jobs:
         env:
           SHOTS: browser-shots
         run: python3 tools/tests/browser_test.py
+
+      - name: Mobile tests (360/390/430 px, slow 4G + CPU 4x, image fallback, VK links)
+        env:
+          SHOTS: browser-shots/mobile
+        run: python3 tools/tests/mobile_test.py
 
       - name: Upload screenshots
         if: always()

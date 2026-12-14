@@ -7,7 +7,7 @@
 Standard library only (plus bs4 already needed by the build); node is used for
 the JavaScript plural test when available.
 """
-import json, re, subprocess, shutil, sys, unittest
+import collections, json, re, subprocess, shutil, sys, unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import unquote
@@ -528,3 +528,129 @@ class ClientScript(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------ mobile / import-artifact audit
+SOURCE_SHA256 = {  # original data: must never change (display fixes happen at generation time only)
+    "vk_full.json": "a89b4dc3706eed8c214787294d85fceae60fd14a9c824d4b9164c1bf72a9a443",
+    "tg.json": "5f4f05cafb2f1499b17cb2574ac75f00cff65f64f9dd3dc5498b6da0c4f4f019",
+    "tg_corrections.json": "aaa0375ea4d9d6bcc45dd8325e0344a8002a8e13a5efb1927cb32d826259d60b",
+    "celebs.json": "32e24e3b2d11349c9001d92195547944d45ef398f59cebca39ab91499fae6386",
+}
+
+
+def post_body(pid):
+    h = (ROOT / "post" / f"{pid}.html").read_text(encoding="utf-8")
+    return re.search(r'<div class="body[^"]*">(.*?)</div>\n', h, re.S).group(1)
+
+
+class VkLinksAndArtifacts(unittest.TestCase):
+    def test_source_json_unchanged(self):
+        import hashlib
+        for name, sha in SOURCE_SHA256.items():
+            self.assertEqual(hashlib.sha256((TOOLS / "source" / name).read_bytes()).hexdigest(), sha, name)
+
+    def test_converter_examples(self):
+        from cslib import clean_post_html
+        f = lambda h, r=(): clean_post_html(h, r)
+        self.assertEqual(f("на [https://vk.com/criticssteam?w=wall-196461758_3557|страницу]."),
+                         'на <a href="https://vk.com/criticssteam?w=wall-196461758_3557" target="_blank" rel="noopener">страницу</a>.')
+        self.assertEqual(f("[id378951233|Сергей Бобов]"), '<a href="https://vk.com/id378951233" target="_blank" rel="noopener">Сергей Бобов</a>')
+        self.assertEqual(f("[club196461758|Критики Steam]"), '<a href="https://vk.com/club196461758" target="_blank" rel="noopener">Критики Steam</a>')
+        self.assertEqual(f("[vk.com/x|y]"), '<a href="https://vk.com/x" target="_blank" rel="noopener">y</a>')
+        self.assertIn("&amp;", f("[https://vk.com/a?b=1&amp;c=2|A &amp; B]"))
+        self.assertEqual(f("[https://vk.com/a|&lt;script&gt;x]"), '<a href="https://vk.com/a" target="_blank" rel="noopener">&lt;script&gt;x</a>')
+        self.assertEqual(f("[id1| ]"), " ")                                   # blank mention: no empty link
+        for bad in ("[javascript:alert(1)|x]", "[data:text/html,1|x]", "[ftp://x|y]", "[#|x]"):
+            self.assertEqual(f(bad), bad)                                   # not a safe target: left as text
+        # inside an existing link nothing is converted (no nested <a>)
+        self.assertEqual(f('<a href="https://x.y">[id1|A] https://z.w/q</a>'), '<a href="https://x.y">[id1|A] https://z.w/q</a>')
+        # bare URL, trailing punctuation stays outside the link
+        self.assertEqual(f("см. https://steamcommunity.com/id/x/recommended/1/."),
+                         'см. <a href="https://steamcommunity.com/id/x/recommended/1/" target="_blank" rel="noopener">https://steamcommunity.com/id/x/recommended/1/</a>.')
+        # photo attachment link duplicating the gallery is removed, an unknown empty link is unwrapped
+        self.assertEqual(f('a<a href="https://sun9-1.userapi.com/p.jpg?x=1&amp;y=2" target="_blank">\n\n</a>b', ["https://sun9-1.userapi.com/p.jpg?x=1&y=2"]), "ab")
+        self.assertEqual(f('a<a href="https://t.me/retra"> </a>b'), "a b")
+        self.assertIn('poll-note', f("x <s>poll</s>"))
+
+    def test_vk1150(self):
+        b = post_body("vk-1150")
+        self.assertIn('<a href="https://vk.com/criticssteam?w=wall-196461758_3557" target="_blank" rel="noopener">страницу</a>', b)
+        self.assertNotIn("[https://", b)
+        self.assertNotIn("<s>poll</s>", b)
+        self.assertNotIn("userapi.com", b)
+        h = (ROOT / "post" / "vk-1150.html").read_text(encoding="utf-8")
+        self.assertRegex(h, r'<img loading="eager" fetchpriority="high" decoding="async" class="picimg" src="\.\./img/vk/1150_0t\.webp" '
+                            r'srcset="\.\./img/vk/1150_0t\.webp 640w, \.\./img/vk/1150_0\.webp 1600w" sizes="[^"]+" width="1600" height="911"')
+
+    def test_no_raw_markup_or_artifacts_in_any_post(self):
+        raw = re.compile(r"\[(?:https?://|(?:m\.)?vk\.com/|(?:id|club|public|event)\d+\|)[^\]]*\]")
+        bad = collections.defaultdict(list)
+        for f in (ROOT / "post").glob("*.html"):
+            b = re.search(r'<div class="body[^"]*">(.*?)</div>\n', f.read_text(encoding="utf-8"), re.S).group(1)
+            if raw.search(b):
+                bad["vk-markup"].append(f.stem)
+            if re.search(r"<a\b[^>]*>\s*</a>", b):
+                bad["empty-link"].append(f.stem)
+            if re.search(r"<s>(?:poll|photo|video)</s>", b):
+                bad["marker"].append(f.stem)
+            if re.search(r"<a\b[^>]*>(?:(?!</a>).)*<a\b", b, re.S):
+                bad["nested-link"].append(f.stem)
+            if "userapi.com" in b:
+                bad["vk-photo-link"].append(f.stem)
+        self.assertEqual(dict(bad), {})
+
+    def test_display_fix_counts(self):
+        fx = MAN["display_fixes"]
+        self.assertEqual({k: len(v) for k, v in fx.items()},
+                         {"bare_urls": 31, "blank_mentions": 5, "dup_photo_links": 2149, "empty_links": 1, "poll_markers": 129, "vk_links": 401})
+        self.assertIn("vk-1150", fx["vk_links"])
+        self.assertEqual(fx["empty_links"], ["tg-424"])
+
+    def test_post_texts_unchanged(self):
+        # the archive keeps the original text of every post (sha1 per post vs. baseline of main)
+        base = {p["id"]: p["text_sha1"] for p in BASE["posts"]}
+        corrected = {f"tg-{k}" for k in CORR}
+        for p in MAN["posts"]:
+            if p["id"] not in corrected:
+                self.assertEqual(p["text_sha1"], base[p["id"]], p["id"])
+
+    def test_first_image_eager_with_dimensions(self):
+        n = 0
+        for f in (ROOT / "post").glob("*.html"):
+            imgs = re.findall(r'<div class="gal">(.*?)</div>', f.read_text(encoding="utf-8"), re.S)[0]
+            tags = re.findall(r"<img [^>]+>", imgs)
+            if not tags:
+                continue
+            n += 1
+            self.assertIn('loading="eager"', tags[0], f.stem)
+            self.assertTrue(all(re.search(r' width="\d+" height="\d+"', t) for t in tags), f.stem)
+            self.assertTrue(all('loading="lazy"' in t for t in tags[1:]), f.stem)
+        self.assertGreater(n, 1800)
+
+    def test_hero_assets_light(self):
+        css = (ROOT / "v3.css").read_text(encoding="utf-8")
+        self.assertNotIn("hero-logo.png", css)                              # 1.3 MB PNG was only a CSS mask
+        self.assertLess((ROOT / "img" / "hero-logo-mask.webp").stat().st_size, 80_000)
+        idx = (ROOT / "index.html").read_text(encoding="utf-8")
+        self.assertIn("hero-logo-520.webp", idx)
+
+
+class ImagesOfBuiltSite(unittest.TestCase):
+    def test_every_referenced_image_exists_and_is_real(self):
+        import check_images
+        refs = check_images.collect()
+        self.assertGreater(len(refs), 5000)
+        bad = {}
+        for key in refs:
+            f = ROOT / key
+            if not f.is_file():
+                bad[key] = "missing"
+                continue
+            with open(f, "rb") as fh:
+                head = fh.read(64)
+            kind = check_images.sniff(head)
+            want = check_images.EXPECT.get(f.suffix.lower())
+            if f.stat().st_size == 0 or kind != want:
+                bad[key] = kind
+        self.assertEqual(bad, {})

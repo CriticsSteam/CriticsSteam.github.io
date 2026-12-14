@@ -8,13 +8,14 @@ from bs4 import BeautifulSoup
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 from cslib import (TAG_RE, is_rubric, tag_key, tag_name, section_text,
-                   plural, nplural, RUBRIC_ALIASES, canon_rubric, canon_rubrics, summarize)
+                   plural, nplural, RUBRIC_ALIASES, canon_rubric, canon_rubrics, summarize,
+                   clean_post_html, display_text)
 
 OUT = Path(os.environ.get("OUT_DIR") or TOOLS.parent)
 SRC = TOOLS / "source"
 # cache-busting tags: bump ASSET_V whenever v3.css / v3.js / games.js change
-ASSET_V = "m3"
-HERO_V = "lg4"
+ASSET_V = "m4"
+HERO_V = "lg5"
 SITE = os.environ.get("SITE_URL", "https://criticssteam.github.io")
 M = ["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"]
 
@@ -188,7 +189,7 @@ if (SRC / "title_overrides.json").exists():
     TITLE_OVR = json.load(open(SRC / "title_overrides.json", encoding="utf-8"))["titles"]
 
 def title_of(p):
-    t = p["text"] or ""
+    t = display_text(p["text"] or "")
     m = re.search(r"(?:»|>>)\s*([^\n#]{2,80})", t)
     if m and len(m.group(1).strip()) > 1:
         return m.group(1).strip(" »>")
@@ -199,6 +200,8 @@ def title_of(p):
     # drop pure hashtag lines
     lines = [l for l in lines if not re.fullmatch(r"[#@\wА-Яа-яЁё\s/]+", l) or not l.startswith("#")]
     if not lines:
+        if re.search(r"(?m)^\s*poll\s*$", p["text"] or ""):  # the VK export left only its poll marker
+            return "Опрос ВКонтакте"
         if p.get("voice"):
             return "Голосовое сообщение"
         if p.get("vk_num"):
@@ -222,7 +225,7 @@ def describe(p, n=160):
     """Clean short description for cards / RSS / meta (see cslib.summarize)."""
     prim = p.get("primary") or "none"
     label = KIND_LABEL.get(prim) or (f"{pretty(prim)}:" if prim != "none" else None)
-    d = summarize(p.get("text") or "", n, kind_label=label, title=p.get("t"))
+    d = summarize(display_text(p.get("text") or ""), n, kind_label=label, title=p.get("t"))
     if not d and p.get("voice"):
         d = f"Голосовое сообщение ({p['voice']})"
     return d
@@ -528,33 +531,48 @@ def nav_html(path, pre):
         bits.append(f'<a href="{pre}{u}"{mark(u)}>{n}</a>')
     return "".join(bits)
 
-def picture(rel, alt, pre="", sizes="(max-width:800px) 100vw, 420px"):
-    """rel is 'img/vk/1_0.webp' (or .jpg). Emits a single WebP srcset: thumb 640w + full 1600w."""
+_DIMS = {}
+
+
+def img_dims(rel):
+    """Intrinsic (width, height) of a local image, read from the file header (cached)."""
+    if rel not in _DIMS:
+        try:
+            from PIL import Image
+            with Image.open(OUT / rel) as im:
+                _DIMS[rel] = im.size
+        except Exception:
+            _DIMS[rel] = None
+    return _DIMS[rel]
+
+
+def picture(rel, alt, pre="", sizes="(max-width:800px) 100vw, 420px", eager=False):
+    """rel is 'img/vk/1_0.webp' (or .jpg). Emits a single WebP srcset: thumb 640w + full 1600w.
+
+    width/height = intrinsic size of the full image, so the browser reserves the space
+    before the file arrives (no collapse to 0 px / layout shift on slow mobile networks).
+    eager=True for the first image of a page (likely LCP): no lazy-loading, high priority.
+    """
     if not rel:
         return ""
     base = media_stem(rel)
     has_w = (OUT / f"{base}.webp").exists()
     has_tw = (OUT / f"{base}t.webp").exists()
+    load = 'loading="eager" fetchpriority="high"' if eager else 'loading="lazy"'
     if has_w:
-        src = f"{pre}{base}t.webp" if has_tw else f"{pre}{base}.webp"
-        srcset = []
-        if has_tw:
-            srcset.append(f"{pre}{base}t.webp 640w")
-        srcset.append(f"{pre}{base}.webp 1600w")
-        return (
-            f'<img loading="lazy" class="picimg" src="{src}" '
-            f'srcset="{esc(", ".join(srcset))}" sizes="{esc(sizes)}" alt="{esc(alt)}">'
-        )
-    # last-resort JPEG if a WebP sibling is missing
-    has_t = (OUT / f"{base}t.jpg").exists()
-    src = f"{pre}{base}t.jpg" if has_t else f"{pre}{base}.jpg"
+        ext, has_t = ".webp", has_tw
+    else:  # last-resort JPEG if a WebP sibling is missing
+        ext, has_t = ".jpg", (OUT / f"{base}t.jpg").exists()
+    src = f"{pre}{base}t{ext}" if has_t else f"{pre}{base}{ext}"
     srcset = []
     if has_t:
-        srcset.append(f"{pre}{base}t.jpg 640w")
-    srcset.append(f"{pre}{base}.jpg 1600w")
+        srcset.append(f"{pre}{base}t{ext} 640w")
+    srcset.append(f"{pre}{base}{ext} 1600w")
+    d = img_dims(f"{base}{ext}")
+    wh = f' width="{d[0]}" height="{d[1]}"' if d else ""
     return (
-        f'<img loading="lazy" class="picimg" src="{src}" '
-        f'srcset="{esc(", ".join(srcset))}" sizes="{esc(sizes)}" alt="{esc(alt)}">'
+        f'<img {load} decoding="async" class="picimg" src="{src}" '
+        f'srcset="{esc(", ".join(srcset))}" sizes="{esc(sizes)}"{wh} alt="{esc(alt)}">'
     )
 
 # which data files each page needs (everything else needs none; the random-post
@@ -584,7 +602,7 @@ def page(path, ttl, desc, body, img="img/og.jpg", depth=0, typ="website", ld=Non
 <link rel="icon" type="image/png" href="{pre}img/favicon.png">
 <link rel="apple-touch-icon" href="{pre}img/apple-touch.png">
 <link rel="alternate" type="application/rss+xml" title="Критики Steam" href="{SITE}/rss.xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,700;0,9..144,900;1,9..144,400&family=Manrope:wght@400;600;800&family=JetBrains+Mono:wght@400;600&family=Oswald:ital,wght@1,600;1,700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{pre}v3.css?v={ASSET_V}">{extra_head}{ldj}</head><body>
 <header class="top"><a class="brand" href="{pre}index.html"><img src="{pre}img/avatar.jpg" alt="Критики Steam"><span>Критики<em>Steam</em></span></a>
@@ -601,22 +619,22 @@ def page(path, ttl, desc, body, img="img/og.jpg", depth=0, typ="website", ld=Non
 <p class="fine">Обзоры принадлежат их авторам в Steam. Изображения знаменитостей использованы в пародийно-юмористическом контексте.</p></footer>
 {"".join(f'<script src="{pre}__DATA_{k}__"></script>' for k in DATA_FOR.get(path, []))}<script src="{pre}v3.js?v={ASSET_V}"></script>{f'<script src="{pre}{extra_js}?v={ASSET_V}"></script>' if extra_js else ''}</body></html>'''
 
-def media_block(p, pre=""):
+def media_block(p, pre="", eager=False):
     if p["imgs"]:
         vid = " vid" if p["video"] else ""
-        return f'<div class="cimg{vid}">{picture(p["imgs"][0], p["t"], pre)}</div>'
+        return f'<div class="cimg{vid}">{picture(p["imgs"][0], p["t"], pre, eager=eager)}</div>'
     # designed text cover — NEVER a blank/striped box
     q = describe(p, 180) or p["t"]
     vid = " vid" if p["video"] else ""
     return f'<div class="cover{vid}"><span class="lbl">{esc(pretty(p["primary"]))}</span><p class="q">{esc(q)}</p></div>'
 
-def card(p, pre=""):
+def card(p, pre="", eager=False):
     src = "vk" if p["source"] == "vk" else "tg"
     srcn = "ВК" if src == "vk" else "TG"
     views = f' · {p["views"]} 👁' if p["views"] else ""
     return (
         f'<a class="card" data-r="{" ".join(p["rubrics"] or ["none"])}" data-y="{p["date"][:4]}" data-s="{p["source"]}" href="{pre}post/{p["id"]}.html">'
-        f'{media_block(p, pre)}<div class="cb"><span class="lbl">{esc(pretty(p["primary"]))}</span>'
+        f'{media_block(p, pre, eager)}<div class="cb"><span class="lbl">{esc(pretty(p["primary"]))}</span>'
         f'<span class="badge-src {src}">{srcn}</span>'
         f'<h3>{esc(p["t"])}</h3><p>{esc(describe(p, 130))}</p>'
         f'<span class="mt">{rd(p["date"])}{views}</span></div></a>'
@@ -626,13 +644,18 @@ def card(p, pre=""):
 (OUT / "post").mkdir(parents=True, exist_ok=True)
 (OUT / "rubric").mkdir(parents=True, exist_ok=True)
 
+DISPLAY_FIXES = {}  # category -> [post ids] (display-only cleanup, see cslib.clean_post_html)
+
 # neighbors within full archive (by date)
 for i, p in enumerate(arch):
-    imgs = "".join(picture(u, p["t"], "../", sizes="(max-width:900px) 100vw, 860px") for u in p["imgs"])
+    imgs = "".join(picture(u, p["t"], "../", sizes="(max-width:900px) 100vw, 860px", eager=(j == 0)) for j, u in enumerate(p["imgs"]))
     is_sur = "сюрреализм" in p["rubrics"]
     body_cls = "body surreal" if is_sur else "body"
     # full HTML — never truncated
-    content = p["html"] or esc(p["text"]).replace("\n", "<br>\n")
+    _st = {}
+    content = clean_post_html(p["html"], p.get("imgs_remote") or (), _st) if p["html"] else esc(p["text"]).replace("\n", "<br>\n")
+    for _k in _st:
+        DISPLAY_FIXES.setdefault(_k, []).append(p["id"])
     extra = iframe_html(p, pre="../")
     crumb = pretty(p["primary"])
     crumb_href = f"../rubric/{p['primary']}.html"
@@ -702,7 +725,7 @@ for k in rub_order:
     body = f'''<section class="pg"><div class="ph1"><span class="kick">Рубрика · {len(ps)}</span>
 <h1>{esc(pretty(k))}</h1>{lead}{extra}
 <p><a class="ghost sm" href="../rubrics.html">Все рубрики</a></p></div>
-<div class="grid">{"".join(card(p, "../") for p in ps)}</div></section>'''
+<div class="grid">{"".join(card(p, "../", eager=j < 2) for j, p in enumerate(ps))}</div></section>'''
     (OUT / "rubric" / f"{k}.html").write_text(
         page(f"rubric/{k}.html", f"{pretty(k)} — Критики Steam", desc, body, depth=1),
         encoding="utf-8")
@@ -788,7 +811,7 @@ for p in arch_new:
     ])
     tags = " ".join(tag_name(t) for t in p["hashtags"])
     rubn = " ".join(pretty(k) for k in (p["rubrics"] or ["none"]))
-    search_rows.append(norm_search(f'{p["t"]} \n {p["text"]} \n {tags} {rubn}'))
+    search_rows.append(norm_search(f'{p["t"]} \n {display_text(p["text"])} \n {tags} {rubn}'))
 
 arch_payload = {
     "rub": {k: pretty(k) for k in rub_order},
@@ -836,7 +859,7 @@ body = f'''<section class="pg"><div class="ph1"><span class="kick">{nplural(len(
 </div>
 {vk_era}
 <p class="mt" id="cnt" aria-live="polite">Показано {min(ARCH_PAGE, len(arch))} из {len(arch)}</p></div>
-<div class="grid" id="ag" data-arch="{ARCH_JS}" data-idx="{SEARCH_JS}" data-page="{ARCH_PAGE}">{"".join(card(p) for p in arch_new[:ARCH_PAGE])}</div>
+<div class="grid" id="ag" data-arch="{ARCH_JS}" data-idx="{SEARCH_JS}" data-page="{ARCH_PAGE}">{"".join(card(p, eager=j < 2) for j, p in enumerate(arch_new[:ARCH_PAGE]))}</div>
 <p class="more-wrap"><a class="btn" id="more" href="archive-page/2.html">Показать ещё</a></p>
 <noscript>{pager(1, "")}</noscript></section>'''
 (OUT / "archive.html").write_text(page("archive.html", "Архив публикаций — Критики Steam",
@@ -849,7 +872,7 @@ for n in range(2, n_pages + 1):
     pbody = f'''<section class="pg"><div class="ph1"><span class="kick">Архив · страница {n} из {n_pages}</span>
 <h1>Архив</h1>
 <p class="lede">Публикации с {rd(chunk[-1]["date"])} по {rd(chunk[0]["date"])}. Поиск и фильтры по всему архиву — на <a href="../archive.html">главной странице архива</a>.</p></div>
-<div class="grid">{"".join(card(p, "../") for p in chunk)}</div>
+<div class="grid">{"".join(card(p, "../", eager=j < 2) for j, p in enumerate(chunk))}</div>
 {pager(n, "../")}</section>'''
     (OUT / "archive-page" / f"{n}.html").write_text(
         page(f"archive-page/{n}.html", f"Архив публикаций, страница {n} — Критики Steam",
@@ -1073,6 +1096,7 @@ for p in reversed(arch):
 manifest = {
     "arch": len(arch), "vk": n_vk, "tg": n_tg,
     "rub_count": rub_count,
+    "display_fixes": {k: sorted(set(v)) for k, v in sorted(DISPLAY_FIXES.items())},
     "surrealism_ids": [p["id"] for p in arch if "сюрреализм" in p["rubrics"]],
     # per-post fingerprint used by tools/tests to prove nothing was lost
     "posts": [

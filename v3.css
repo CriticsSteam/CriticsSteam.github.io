@@ -140,7 +140,7 @@ iframe.emb, .video-frame{width:100%;aspect-ratio:16/9;border:0;border-radius:6px
 .hero-logo-sheen{position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(115deg,transparent 36%,rgba(255,236,190,.45) 50%,transparent 64%);
   background-size:220% 100%;background-position:-120% 0;mix-blend-mode:soft-light;
-  -webkit-mask-image:url("img/hero-logo.png");mask-image:url("img/hero-logo.png");
+  -webkit-mask-image:url("img/hero-logo-mask.webp");mask-image:url("img/hero-logo-mask.webp");
   -webkit-mask-size:100% 100%;mask-size:100% 100%;-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;
   animation:logosweep 8s ease-in-out 1.8s infinite}
 @keyframes logosweep{

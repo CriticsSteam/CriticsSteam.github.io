@@ -526,6 +526,24 @@ class ClientScript(unittest.TestCase):
         self.assertIn(f"v3.css?v={tag}", h)
 
 
+
+class LiveCheckWorkflow(unittest.TestCase):
+    """The post-deployment check must really trigger and must not hide failures."""
+
+    def setUp(self):
+        self.text = (ROOT / ".github/workflows/live-check.yml").read_text(encoding="utf-8")
+
+    def test_trigger_names_the_real_pages_workflow(self):
+        # the dynamic Pages workflow is named "pages build and deployment" (API/CLI: pages-build-deployment)
+        self.assertIn('"pages build and deployment"', self.text)
+        self.assertIn("workflow_run:", self.text)
+        self.assertIn("workflow_dispatch:", self.text)
+        self.assertNotIn("pull_request", self.text)
+
+    def test_failures_are_not_swallowed(self):
+        self.assertNotRegex(self.text, r"(?m)^\s*continue-on-error:\s*true")
+        self.assertNotIn("|| true", self.text)
+
 if __name__ == "__main__":
     unittest.main()
 

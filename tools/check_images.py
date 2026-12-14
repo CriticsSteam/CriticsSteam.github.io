@@ -14,7 +14,7 @@ the file is not empty / not a Git LFS pointer / not HTML, and Pillow can fully d
 With --live: HTTP status, Content-Type and that the downloaded bytes equal the local file.
 Exit code 1 if anything is broken.
 """
-import argparse, collections, concurrent.futures as cf, io, json, re, sys, urllib.parse, urllib.request
+import argparse, collections, concurrent.futures as cf, io, json, os, re, sys, urllib.parse, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -208,6 +208,15 @@ def main():
     if s["broken"]:
         print("  posts affected:", s["posts_affected"][:50])
     print("  largest:", [(k, b) for b, k in s["largest"][:5]])
+    summ = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summ:
+        with open(summ, "a", encoding="utf-8") as fh:
+            fh.write(f"### Images ({'live' if a.live else 'local'})\n\n{'FAILED' if s['broken'] else 'OK'}: "
+                     f"{s['total']} referenced, ok {s['ok']}, broken {s['broken']}\n\n")
+            for r, ks in s["by_reason"].items():
+                fh.write(f"- **{r}**: {len(ks)}, e.g. `{'`, `'.join(map(str, ks[:8]))}`\n")
+    if s["broken"] and os.environ.get("GITHUB_ACTIONS"):
+        print(f"::error title=Broken images::{s['broken']} of {s['total']} referenced images are broken")
     if a.json:
         Path(a.json).write_text(json.dumps({"summary": s, "results": res, "refs": {k: sorted(v) for k, v in refs.items()}},
                                            ensure_ascii=False, indent=1), encoding="utf-8")

@@ -12,10 +12,17 @@ from data/archive.js. For each image checks: the file exists with exactly this
 (case-sensitive) path, the magic bytes match the extension (RIFF/WEBP, JPEG, PNG, GIF),
 the file is not empty / not a Git LFS pointer / not HTML, and Pillow can fully decode it.
 With --live: HTTP status, Content-Type and that the downloaded bytes equal the local file.
-Exit code 1 if anything is broken.
+Live downloads are polite (rate limit, limited concurrency, Retry-After, backoff; see
+tools/livecheck_lib.py) and reuse responses stored in --cache-dir by check_live_site.py.
+Exit codes: 0 OK; 1 broken images (real problem); 2 no broken image, but some images could
+not be checked because HTTP 429 / 5xx / network errors persisted after all retries
+(unverifiable, not a pass).
 """
-import argparse, collections, concurrent.futures as cf, io, json, os, re, sys, urllib.parse, urllib.request
+import argparse, collections, concurrent.futures as cf, io, json, os, re, sys, urllib.parse
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import livecheck_lib as lc  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = "https://criticssteam.github.io/"
@@ -144,23 +151,20 @@ def check_local(refs):
     return res
 
 
-def fetch(key, timeout=30):
-    url = SITE + urllib.parse.quote(key)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13) CriticsSteam-image-audit"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.headers.get("Content-Type", ""), r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.headers.get("Content-Type", ""), b""
-    except Exception as e:
-        return 0, str(e)[:80], b""
+UNVERIFIABLE_PREFIX = "unverifiable"
 
 
-def check_live(refs, workers=24):
+def check_live(refs, fetcher=None, cache=None, base=SITE, workers=4):
+    """{key: (reason or None, info)}. reason 'unverifiable-...' = could not be checked."""
+    fetcher = fetcher or lc.Fetcher()
     res = {}
 
     def one(key):
-        st, ct, b = fetch(key)
+        r = lc.get_cached(fetcher, cache, lc.live_url(base, key))
+        st, ct, b = r["status"], r["headers"].get("content-type", ""), r["body"]
+        if r["outcome"] == lc.UNVERIFIABLE:
+            return key, (f"unverifiable-{r.get('reason', '').split(' ')[0] or 'unknown'}",
+                         {"status": st, "reason": r.get("reason"), "attempts": r.get("attempts")})
         if st != 200:
             return key, (f"http-{st}", {"ct": ct})
         reason, info = check_bytes(key, b)
@@ -170,10 +174,10 @@ def check_live(refs, workers=24):
         local = ROOT / key
         if not reason and local.is_file() and local.read_bytes() != b:
             reason = "live-differs-from-repo"
-        info.update({"status": st, "ct": ct})
+        info.update({"status": st, "ct": ct, "cached": bool(r.get("cached"))})
         return key, (reason, info)
 
-    with cf.ThreadPoolExecutor(workers) as ex:
+    with cf.ThreadPoolExecutor(max(1, workers)) as ex:
         for key, r in ex.map(one, sorted(refs)):
             res[key] = r
     return res
@@ -184,43 +188,69 @@ def summarize(refs, res):
     by = collections.defaultdict(list)
     for k, (reason, _i) in bad.items():
         by[reason].append(k)
+    unver = {k for k, v in bad.items() if v[0].startswith(UNVERIFIABLE_PREFIX)}
     sizes = [v[1].get("bytes", 0) for v in res.values() if not v[0]]
     big = sorted(((v[1].get("bytes", 0), k) for k, v in res.items() if not v[0]), reverse=True)[:10]
-    out = {"total": len(res), "ok": len(res) - len(bad), "broken": len(bad),
+    out = {"total": len(res), "ok": len(res) - len(bad), "broken": len(bad) - len(unver),
+           "unverifiable": len(unver),
            "by_reason": {r: sorted(ks) for r, ks in by.items()},
            "posts_affected": sorted({x.split(":")[-1].replace("post/", "").replace(".html", "")
-                                     for k in bad for x in refs[k]}),
+                                     for k in bad if k not in unver for x in refs[k]}),
            "total_bytes_ok": sum(sizes), "largest": big}
+    out["exit_code"] = 1 if out["broken"] else (2 if out["unverifiable"] else 0)
     return out
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--live", action="store_true")
-    ap.add_argument("--json")
-    a = ap.parse_args()
-    refs = collect()
-    res = check_live(refs) if a.live else check_local(refs)
+def report(refs, res, live, json_path=None):
     s = summarize(refs, res)
-    print(f"{'live' if a.live else 'local'}: {s['total']} images referenced, ok {s['ok']}, broken {s['broken']}")
+    code = s["exit_code"]
+    verdict = {0: "OK", 1: "FAILED (broken images)", 2: "INCOMPLETE (unverifiable images, not a pass)"}[code]
+    line = (f"{'live' if live else 'local'}: {s['total']} images referenced, ok {s['ok']}, "
+            f"broken {s['broken']}, unverifiable {s['unverifiable']}")
+    print(line)
     for r, ks in s["by_reason"].items():
         print(f"  {r}: {len(ks)}  e.g. {ks[:5]}")
     if s["broken"]:
         print("  posts affected:", s["posts_affected"][:50])
     print("  largest:", [(k, b) for b, k in s["largest"][:5]])
+    if live:
+        print(f"images result: {verdict}, exit code {code}")
     summ = os.environ.get("GITHUB_STEP_SUMMARY")
     if summ:
         with open(summ, "a", encoding="utf-8") as fh:
-            fh.write(f"### Images ({'live' if a.live else 'local'})\n\n{'FAILED' if s['broken'] else 'OK'}: "
-                     f"{s['total']} referenced, ok {s['ok']}, broken {s['broken']}\n\n")
+            fh.write(f"### Images ({'live' if live else 'local'})\n\n**{verdict}**: "
+                     f"{s['total']} referenced, ok {s['ok']}, broken {s['broken']}, unverifiable {s['unverifiable']}\n\n")
             for r, ks in s["by_reason"].items():
-                fh.write(f"- **{r}**: {len(ks)}, e.g. `{'`, `'.join(map(str, ks[:8]))}`\n")
-    if s["broken"] and os.environ.get("GITHUB_ACTIONS"):
-        print(f"::error title=Broken images::{s['broken']} of {s['total']} referenced images are broken")
-    if a.json:
-        Path(a.json).write_text(json.dumps({"summary": s, "results": res, "refs": {k: sorted(v) for k, v in refs.items()}},
-                                           ensure_ascii=False, indent=1), encoding="utf-8")
-    return 1 if s["broken"] else 0
+                cat = "unverifiable" if r.startswith(UNVERIFIABLE_PREFIX) else "broken"
+                fh.write(f"- **{r}** ({cat}): {len(ks)}, e.g. " + ", ".join(chr(96) + str(x) + chr(96) for x in ks[:8]) + "\n")
+            fh.write("\n")
+    if os.environ.get("GITHUB_ACTIONS"):
+        if s["broken"]:
+            print(f"::error title=Broken images::{s['broken']} of {s['total']} referenced images are broken")
+        if s["unverifiable"]:
+            print(f"::error title=Image check incomplete: images unverifiable (rate limit / server errors)::"
+                  f"{s['unverifiable']} of {s['total']} referenced images could not be checked after retries; this is NOT a pass")
+    if json_path:
+        Path(json_path).write_text(json.dumps({"summary": s, "results": res, "refs": {k: sorted(v) for k, v in refs.items()}},
+                                              ensure_ascii=False, indent=1), encoding="utf-8")
+    return s, code
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", action="store_true")
+    ap.add_argument("--json")
+    ap.add_argument("--base", default=SITE)
+    lc.add_fetch_args(ap)
+    a = ap.parse_args(argv)
+    refs = collect()
+    if a.live:
+        cache = lc.ResponseCache(a.cache_dir) if a.cache_dir else None
+        res = check_live(refs, fetcher=lc.make_fetcher(a), cache=cache, base=a.base, workers=a.workers)
+    else:
+        res = check_local(refs)
+    _s, code = report(refs, res, a.live, a.json)
+    return code
 
 
 if __name__ == "__main__":

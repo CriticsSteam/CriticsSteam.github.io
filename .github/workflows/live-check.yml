@@ -6,6 +6,17 @@ name: Live site check
 # so it cannot block normal PR CI. A real failure makes the job FAIL (red run, error
 # annotation and a summary on the run page); there is no continue-on-error.
 # Note: workflow_run and workflow_dispatch only work once this file is on the default branch.
+#
+# Downloads are polite: at most 4 in parallel and 4 requests/second, Retry-After honoured,
+# exponential backoff with jitter on 429 / 5xx / network errors, bounded retries and time budget.
+# Both checks run in ONE process and share a response cache, so every URL is downloaded once.
+#
+# Exit codes of tools/check_live_site.py:
+#   0  OK            everything verified
+#   1  CORRUPTED     real problem: 404/HTTP error, empty, differs from repo, undecodable, wrong type
+#   2  UNVERIFIABLE  no real problem, but some files could not be checked (429/5xx/network after
+#                    all retries or time budget). NOT a pass: the job fails with its own message.
+#   3  ERROR         the check could not run
 on:
   workflow_dispatch:
   workflow_run:
@@ -22,7 +33,7 @@ jobs:
     # after a deployment: only if it succeeded (a failed deploy has its own red run)
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,13 +46,21 @@ jobs:
       - name: Let the CDN settle after a deployment
         if: github.event_name == 'workflow_run'
         run: sleep 120
-      - name: Every published file is served non-empty, byte-for-byte, images decode
-        # transient network errors are retried inside the script (3 tries per file);
-        # HTTP errors, empty bodies and content differences fail the job.
-        run: python3 tools/check_live_site.py --json live-site.json
-      - name: Every referenced image is served and decodes
-        if: always()
-        run: python3 tools/check_images.py --live --json live-images.json
+      - name: Every published file is served non-empty, byte-for-byte, and every referenced image decodes
+        env:
+          LIVE_CHECK_CACHE: ${{ runner.temp }}/live-check-cache
+        run: |
+          set +e
+          python3 tools/check_live_site.py --json live-site.json --images-json live-images.json \
+            --rate 4 --workers 4 --retries 6 --budget 3000
+          code=$?
+          echo "check exit code: $code"
+          case "$code" in
+            0) echo "Live site OK" >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo "::error title=Live site check failed::Published site is corrupted or differs from the repository (exit code 1)"; exit 1 ;;
+            2) echo "::error title=Live site check incomplete::Some files could not be verified because of rate limiting / server errors after all retries (exit code 2). This is NOT a pass."; exit 2 ;;
+            *) echo "::error title=Live site check error::The check could not run (exit code $code)"; exit 1 ;;
+          esac
       - uses: actions/upload-artifact@v4
         if: always()
         with:
